@@ -187,9 +187,20 @@ func saveSyncRecords(_ rs: [SyncRecord]) {
 
 struct SyncScope { var items: [SyncLocalItem] = []; var groupLine = -1; var insertAt = -1 }
 
-/// 分组内直属的待办（不含子分组里的）；insertAt = 新条目插入的位置
-func scanSyncGroup(_ lines: [String], _ name: String) -> SyncScope {
+/// all = true：整个文件的待办都参与同步；否则只取分组内直属的待办（不含子分组里的）。
+/// insertAt = 从手机新建的条目插入的位置（同步分组末尾；分组不存在时为 -1，届时在文件末尾新建分组）
+func scanSyncGroup(_ lines: [String], _ name: String, all: Bool = false) -> SyncScope {
     var sc = SyncScope()
+    func taskItem(_ i: Int, _ L: LineInfo) -> SyncLocalItem? {
+        let t = trimmed(L.text)
+        guard L.kind == .todo, !t.isEmpty, !t.contains("{{") else { return nil }
+        return SyncLocalItem(line: i, text: t, done: L.ok, due: L.hasDue ? L.due : 0)
+    }
+    if all {
+        var groupSc = scanSyncGroup(lines, name, all: false)
+        groupSc.items = lines.indices.compactMap { taskItem($0, parseLine(lines[$0])) }
+        return groupSc
+    }
     guard let gi = lines.indices.first(where: { let L = parseLine(lines[$0]); return L.kind == .group && trimmed(L.text) == name }) else { return sc }
     let gl = parseLine(lines[gi]).level
     sc.groupLine = gi; sc.insertAt = gi + 1
@@ -204,12 +215,9 @@ func scanSyncGroup(_ lines: [String], _ name: String) -> SyncScope {
         } else if L.kind == .groupEnd {
             if L.level <= gl { break }
             if nested > 0 && L.level <= nested { nested = 0 }
-        } else if L.kind == .todo && nested == 0 {
-            let t = trimmed(L.text)
-            if !t.isEmpty && !t.contains("{{") {
-                sc.items.append(SyncLocalItem(line: i, text: t, done: L.ok, due: L.hasDue ? L.due : 0))
-                sc.insertAt = i + 1
-            }
+        } else if nested == 0, let it = taskItem(i, L) {
+            sc.items.append(it)
+            sc.insertAt = i + 1
         }
         i += 1
     }
@@ -611,7 +619,7 @@ final class ReminderSync {
         guard let data = FileManager.default.contents(atPath: c.todoPath) else { return "读不到 TODO 文件" }
         let original = decodeText(data)
         let lines = splitLines(original)
-        let sc = scanSyncGroup(lines, c.syncGroup)
+        let sc = scanSyncGroup(lines, c.syncGroup, all: c.syncAllTasks)
 
         var inp = SyncInput()
         inp.local = sc.items
@@ -744,7 +752,7 @@ final class SyncSettingsDialog: NSObject {
     override init() {
         super.init()
         alert.messageText = "提醒事项同步设置"
-        alert.informativeText = "TODO.txt 里「## 分组名」下的待办，会与苹果提醒事项和 Google Tasks 中同名的列表双向同步（勾选完成、截止时间、增删改）。Google 需要你自己的 OAuth 客户端（桌面应用类型），步骤见 README。"
+        alert.informativeText = "TODO.txt 里的待办（或只取「## 分组名」下的，见菜单「同步全部待办」）会与苹果提醒事项和 Google Tasks 中同名的列表双向同步（勾选完成、截止时间、增删改）；手机上新建的提醒放进该分组。Google 需要你自己的 OAuth 客户端（桌面应用类型），步骤见 README。"
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "保存并登录 Google")
         alert.addButton(withTitle: "取消")

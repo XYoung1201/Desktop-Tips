@@ -87,6 +87,8 @@ using namespace std::chrono;
 #define ID_SYNC_LOGIN 303
 #define ID_SYNC_LOGOUT 304
 #define ID_SYNC_SETTINGS 305
+#define ID_SYNC_ALL 306
+#define ID_TASK_DELETE 120        // 删除任务（会同步删除提醒事项 / Google Tasks 中的对应条目）
 
 #define ID_TASK_CD_FIRST 101      // 101..108 = 快速倒计时（换算成截止时间）
 #define ID_TASK_DUE_SET 110       // 设置截止时间 / 剩余时长…
@@ -99,7 +101,7 @@ using namespace std::chrono;
 #define ID_GROUP_FOLD 117         // 折叠 / 展开分组
 #define ID_CD_DELETE 118          // 删除独立倒计时
 #define ID_ITEM_SHOW 119          // 折叠 / 隐藏分组时仍显示该任务（_SHOW）
-#define ID_ITEM_LAST 119
+#define ID_ITEM_LAST 120
 
 #define TIMER_REFRESH 1
 #define TIMER_REMINDER_CHECK 2
@@ -163,7 +165,8 @@ static int  g_dueInputMode = 1;                 // 倒计时对话框默认页�
 static bool g_sinkCompleted = false;            // 勾选完成后是否把已完成项沉到段末，配置键 SinkCompleted（默认不移动）
 // 提醒事项同步（Google Tasks；苹果提醒事项只在 macOS 版）
 static bool g_syncGoogle = false;               // 配置键 SyncGoogle
-static std::wstring g_syncGroup = L"提醒事项";  // 配置键 SyncGroup：TODO 中参与同步的分组
+static bool g_syncAllTasks = true;              // 配置键 SyncAllTasks：全部待办参与同步（0 = 只同步 SyncGroup 分组）
+static std::wstring g_syncGroup = L"提醒事项";  // 配置键 SyncGroup：手机上新建的提醒放进的分组
 static std::wstring g_syncList = L"DesktopTip"; // 配置键 SyncList：Google Tasks 中对应的列表名
 static int g_syncEvery = 5;                     // 配置键 SyncEvery：自动同步间隔（分钟）
 static std::string g_googleClientId;            // 配置键 GoogleClientId
@@ -2203,7 +2206,7 @@ static void HandleItemCommand(HWND hwnd, int id)
         SnapshotRowsForSettle();
         ToggleItemShow(hint, key);
         SetAnimTimer(hwnd);
-    } else if (id == ID_CD_DELETE) {
+    } else if (id == ID_CD_DELETE || id == ID_TASK_DELETE) {
         DeleteItem(hint, key);
         stopAlert = true;
     }
@@ -2472,6 +2475,7 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(hMenu, MF_STRING | (L.show ? MF_CHECKED : MF_UNCHECKED), ID_ITEM_SHOW, L"分组折叠 / 隐藏时仍显示");
                 AppendMenuW(hMenu, MF_STRING, ID_ITEM_HIDE, L.hide ? L"取消隐藏" : L"隐藏");
+                if (!isCd) AppendMenuW(hMenu, MF_STRING, ID_TASK_DELETE, L"删除任务");
             }
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             break;
@@ -2696,6 +2700,7 @@ void confWrite() {
     ofs << "DueDisplay: " << (g_dueShowAbsolute ? 1 : 0) << std::endl;
     ofs << "DueInputMode: " << g_dueInputMode << std::endl;
     ofs << "SyncGoogle: " << (g_syncGoogle ? 1 : 0) << std::endl;
+    ofs << "SyncAllTasks: " << (g_syncAllTasks ? 1 : 0) << std::endl;
     ofs << "SyncGroup: " << WideToUtf8(g_syncGroup) << std::endl;
     ofs << "SyncList: " << WideToUtf8(g_syncList) << std::endl;
     ofs << "SyncEvery: " << g_syncEvery << std::endl;
@@ -4009,9 +4014,25 @@ static void GoogleLogin(const std::string& clientId, const std::string& clientSe
 // ---------------------------------------------------------------- TODO 文件中的同步分组
 struct SyncScope { std::vector<rsync::LocalItem> items; int groupLine = -1; int insertAt = -1; };
 
-static SyncScope ScanSyncGroup(const std::vector<std::wstring>& lines, const std::wstring& name)
+static bool SyncTaskItem(int i, const LineInfo& L, rsync::LocalItem& it)
+{
+    std::wstring t = TrimCopy(L.text);
+    if (L.kind != LK_TODO || t.empty() || t.find(L"{{") != std::wstring::npos) return false;
+    it.line = i; it.text = t; it.done = L.ok; it.due = L.hasDue ? L.due : 0;
+    return true;
+}
+
+// all = true：整个文件的待办都参与同步；否则只取分组内直属的待办。insertAt = 手机上新建的条目插入的位置
+static SyncScope ScanSyncGroup(const std::vector<std::wstring>& lines, const std::wstring& name, bool all = false)
 {
     SyncScope sc;
+    if (all) {
+        sc = ScanSyncGroup(lines, name, false);
+        sc.items.clear();
+        rsync::LocalItem it;
+        for (int i = 0; i < (int)lines.size(); ++i) if (SyncTaskItem(i, ParseLine(lines[i]), it)) sc.items.push_back(it);
+        return sc;
+    }
     int gi = -1;
     for (int i = 0; i < (int)lines.size(); ++i) {
         LineInfo L = ParseLine(lines[i]);
@@ -4030,13 +4051,9 @@ static SyncScope ScanSyncGroup(const std::vector<std::wstring>& lines, const std
         } else if (L.kind == LK_GROUP_END) {
             if (L.level <= gl) break;
             if (nested > 0 && L.level <= nested) nested = 0;
-        } else if (L.kind == LK_TODO && nested == 0) {
-            std::wstring t = TrimCopy(L.text);
-            if (!t.empty() && t.find(L"{{") == std::wstring::npos) {
-                rsync::LocalItem it; it.line = i; it.text = t; it.done = L.ok; it.due = L.hasDue ? L.due : 0;
-                sc.items.push_back(it);
-                sc.insertAt = i + 1;
-            }
+        } else if (nested == 0) {
+            rsync::LocalItem it;
+            if (SyncTaskItem(i, L, it)) { sc.items.push_back(it); sc.insertAt = i + 1; }
         }
     }
     return sc;
@@ -4085,7 +4102,7 @@ static long long SyncWithDay(long long dayFrom, long long timeFrom)
 }
 
 // ---------------------------------------------------------------- 一次完整的同步（后台线程）
-struct SyncJob { std::string todoPath, clientId, clientSecret; std::wstring group, list; };
+struct SyncJob { std::string todoPath, clientId, clientSecret; std::wstring group, list; bool all; };
 
 static std::wstring RunSync(const SyncJob& job, bool& retry)
 {
@@ -4100,7 +4117,7 @@ static std::wstring RunSync(const SyncJob& job, bool& retry)
         original.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     }
     std::vector<std::wstring> lines = SplitLinesW(DecodeAutoToUtf16(original));
-    SyncScope sc = ScanSyncGroup(lines, job.group);
+    SyncScope sc = ScanSyncGroup(lines, job.group, job.all);
 
     rsync::Input in;
     in.local = sc.items;
@@ -4149,7 +4166,7 @@ static void SyncNow(HWND hwnd)
     if (!SyncEnabled()) return;
     if (g_syncRunning) { g_syncPending = true; return; }
     g_syncRunning = true;
-    SyncJob job{ TODO_PATH, g_googleClientId, g_googleClientSecret, g_syncGroup, g_syncList };
+    SyncJob job{ TODO_PATH, g_googleClientId, g_googleClientSecret, g_syncGroup, g_syncList, g_syncAllTasks };
     std::thread([hwnd, job]() {
         bool retry = false;
         std::wstring err = RunSync(job, retry);
@@ -4249,7 +4266,7 @@ static LRESULT CALLBACK SyncDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         int y = 16;
         mk(0, L"STATIC", L"提醒事项同步设置", 0, P, y, W - 2 * P, 24, 0, s->fontBold);
         y += 28;
-        mk(0, L"STATIC", L"TODO 中「## 分组名」下的待办，会与 Google Tasks 中同名列表双向同步（勾选、截止日期、增删改）。需要你自己的 Google OAuth 客户端（桌面应用类型），步骤见 README。苹果提醒事项请在 macOS 版中开启。",
+        mk(0, L"STATIC", L"TODO 中的待办（或只取「## 分组名」下的，见菜单）会与 Google Tasks 中同名列表双向同步（勾选、截止日期、增删改），手机上新建的放进该分组。需要你自己的 Google OAuth 客户端（桌面应用类型），步骤见 README。苹果提醒事项请在 macOS 版中开启。",
            SS_NOPREFIX, P, y, W - 2 * P, 58, 0, s->fontSmall);
         y += 64;
         static const wchar_t* labels[5] = { L"TODO 中的分组名", L"Google Tasks 列表名", L"自动同步间隔（分钟）", L"Google OAuth 客户端 ID", L"Google OAuth 客户端密钥" };
@@ -4377,6 +4394,7 @@ static bool HandleSyncCommand(HWND hwnd, int id)
         if (GoogleSignedIn()) SyncNow(hwnd); else StartGoogleSignIn(hwnd);
         return true;
     case ID_SYNC_LOGIN: StartGoogleSignIn(hwnd); return true;
+    case ID_SYNC_ALL: g_syncAllTasks = !g_syncAllTasks; confWrite(); SyncNow(hwnd); return true;
     case ID_SYNC_LOGOUT: GoogleSignOut(); g_syncGoogle = false; confWrite(); return true;
     case ID_SYNC_SETTINGS: {
         int r = ShowSyncSettings(hwnd);
@@ -4399,6 +4417,8 @@ static void AppendSyncMenu(HMENU hMenu)
     AppendMenuW(m, MF_STRING | ((g_syncGoogle && GoogleSignedIn()) ? MF_CHECKED : 0), ID_SYNC_GOOGLE, L"同步 Google Tasks");
     if (GoogleSignedIn()) AppendMenuW(m, MF_STRING, ID_SYNC_LOGOUT, L"退出 Google 登录");
     else AppendMenuW(m, MF_STRING | (g_googleLoginRunning ? MF_GRAYED : 0), ID_SYNC_LOGIN, L"登录 Google…");
+    std::wstring allLabel = L"同步全部待办（取消则只同步「" + g_syncGroup + L"」分组）";
+    AppendMenuW(m, MF_STRING | (g_syncAllTasks ? MF_CHECKED : 0), ID_SYNC_ALL, allLabel.c_str());
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"苹果提醒事项：请在 macOS 版中同步");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_SYNC_SETTINGS, L"同步设置…");
@@ -5113,6 +5133,9 @@ void readFromFile(int& x, int& y) {
         else if (line.find("SyncGroup:") == 0 || line.find("SyncList:") == 0) {
             std::wstring v = TrimCopy(DecodeAutoToUtf16(line.substr(line.find(":") + 1)));
             if (!v.empty()) (line[4] == 'G' ? g_syncGroup : g_syncList) = v;
+        }
+        else if (line.find("SyncAllTasks:") == 0) {
+            g_syncAllTasks = (std::atoi(line.substr(line.find(":") + 1).c_str()) != 0);
         }
         else if (line.find("SyncEvery:") == 0) {
             int v = std::atoi(line.substr(line.find(":") + 1).c_str());
