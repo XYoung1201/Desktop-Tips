@@ -3956,7 +3956,7 @@ static void GoogleLogin(const std::string& clientId, const std::string& clientSe
     g.s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = 0; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     int alen = sizeof addr;
-    if (g.s == INVALID_SOCKET || bind(g.s, (sockaddr*)&addr, sizeof addr) != 0 || listen(g.s, 1) != 0 ||
+    if (g.s == INVALID_SOCKET || ::bind(g.s, (sockaddr*)&addr, sizeof addr) != 0 || ::listen(g.s, 1) != 0 ||
         getsockname(g.s, (sockaddr*)&addr, &alen) != 0) throw SyncFail{ L"无法监听本机端口" };
     std::string redirect = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
 
