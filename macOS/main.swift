@@ -30,6 +30,7 @@ struct Config {
     var hoverHide = true         // 始终置顶时鼠标悬停隐藏（按住 ⌘ 可操作）
     var hoverHideDelay = 1000    // 悬停多久后才隐藏（毫秒）；隐藏后鼠标离开卡片即恢复
     var showHidden = false       // 临时显示带 _HIDE 的条目（淡显）
+    var otherFolded = false      // 「其他」分组是否折叠
     var dueShowAbsolute = false  // 截止时间胶囊显示截止时刻（true）还是剩余时长（false）
     var dueInputMode = 1         // 倒计时对话框默认页：0 = 截止时间，1 = 剩余时长
     var sinkCompleted = false    // 勾选完成后是否把已完成项沉到段末（默认原位不动）
@@ -75,6 +76,7 @@ struct Config {
             case "HoverHide": c.hoverHide = n != 0
             case "HoverHideDelay": c.hoverHideDelay = max(0, min(60000, n))
             case "ShowHidden": c.showHidden = n != 0
+            case "OtherFolded": c.otherFolded = n != 0
             case "DueDisplay": c.dueShowAbsolute = n != 0
             case "DueInputMode": c.dueInputMode = n == 0 ? 0 : 1
             case "SinkCompleted": c.sinkCompleted = n != 0
@@ -100,7 +102,7 @@ struct Config {
         out += "TextColor_R: \(text.r)\nTextColor_G: \(text.g)\nTextColor_B: \(text.b)\n"
         out += "BgAlpha: \(bgAlpha)\nBgColor_R: \(bg.r)\nBgColor_G: \(bg.g)\nBgColor_B: \(bg.b)\n"
         out += "FontFamily: \(fontFamily)\nDisplayMode: \(displayMode)\nCountdownRepeat: \(countdownRepeat ? 1 : 0)\n"
-        out += "HoverHide: \(hoverHide ? 1 : 0)\nShowHidden: \(showHidden ? 1 : 0)\nSinkCompleted: \(sinkCompleted ? 1 : 0)\n"
+        out += "HoverHide: \(hoverHide ? 1 : 0)\nShowHidden: \(showHidden ? 1 : 0)\nSinkCompleted: \(sinkCompleted ? 1 : 0)\nOtherFolded: \(otherFolded ? 1 : 0)\n"
         out += "DueDisplay: \(dueShowAbsolute ? 1 : 0)\nDueInputMode: \(dueInputMode)\n"
         out += "SurfaceLead: \(surfaceLead)\nSurfaceEvery: \(surfaceEvery)\nHoverHideDelay: \(hoverHideDelay)\n"
         out += "PauseUntil: \(pauseUntil)\n"
@@ -173,6 +175,7 @@ struct LineInfo {
 
 let keyCDPrefix = "\u{1}C"      // 独立倒计时的键前缀
 let keyGroupPrefix = "\u{1}G"   // 分组的键前缀
+let keyOtherGroup = "\u{1}O"    // 「其他」标题的键（不对应文件中的行）
 func isCountdownKey(_ k: String) -> Bool { k.hasPrefix(keyCDPrefix) }
 func isGroupKey(_ k: String) -> Bool { k.hasPrefix(keyGroupPrefix) }
 func keyDisplayName(_ k: String) -> String { (isCountdownKey(k) || isGroupKey(k)) ? String(k.dropFirst(2)) : k }
@@ -747,7 +750,7 @@ struct Row {
     var depth = 0                // 嵌套深度（缩进）
     var fade = 1.0               // 隐藏项淡显
     var orphan = false           // 不在任何可见分组标题下（无分组，或分组隐藏但本条 _SHOW）→ 归入「其他」
-    var synthetic = false        // 程序生成的「其他」标题（不对应文件中的行，不可点击）
+    var synthetic = false        // 程序生成的「其他」标题（不对应文件中的行；折叠状态存配置 OtherFolded）
     var hasDue = false
     var due = 0
     // 分组
@@ -905,8 +908,17 @@ final class CardView: NSView {
             seg += 1
             var h = Row(type: .group)
             h.text = "其他"; h.synthetic = true; h.seg = seg
-            rs.append(h)
-            for var o in orphans { o.depth = 0; o.seg = seg; rs.append(o) }
+            h.key = keyOtherGroup; h.folded = cfg.otherFolded
+            if cfg.otherFolded {   // 折叠：条目不显示，计入标题右侧的摘要
+                for o in orphans where !o.done && o.fade >= 1 {
+                    if o.type == .todo { h.openCount += 1 }
+                    if o.hasDue, h.nearestDue == 0 || o.due < h.nearestDue { h.nearestDue = o.due }
+                }
+                rs.append(h)
+            } else {
+                rs.append(h)
+                for var o in orphans { o.depth = 1; o.seg = seg; rs.append(o) }   // 与普通分组一样缩进一级
+            }
         }
         // 开启「已完成项沉底」时：已完成排在后面（只在同一段内）
         if cfg.sinkCompleted {
@@ -1209,9 +1221,7 @@ final class CardView: NSView {
             if r.type == .group {
                 let cs = checkD * 0.30, ccx = box.midX, gcy = ry + r.h / 2
                 let chev = NSBezierPath()
-                if r.synthetic {   // 「其他」：短横线代替箭头，表示不可折叠
-                    chev.move(to: NSPoint(x: ccx - cs * 0.8, y: gcy)); chev.line(to: NSPoint(x: ccx + cs * 0.8, y: gcy))
-                } else if r.folded {
+                if r.folded {
                     chev.move(to: NSPoint(x: ccx - cs * 0.45, y: gcy - cs)); chev.line(to: NSPoint(x: ccx + cs * 0.55, y: gcy)); chev.line(to: NSPoint(x: ccx - cs * 0.45, y: gcy + cs))
                 } else {
                     chev.move(to: NSPoint(x: ccx - cs, y: gcy - cs * 0.45)); chev.line(to: NSPoint(x: ccx, y: gcy + cs * 0.55)); chev.line(to: NSPoint(x: ccx + cs, y: gcy - cs * 0.45))
@@ -1224,8 +1234,8 @@ final class CardView: NSView {
                     let sc = (r.nearestDue > 0 && r.nearestDue <= nowE) ? coral : metaC
                     drawText(r.summary, fMeta, rightX - ss.width, ry + (r.h - ss.height) / 2, sc.faded(fd * 0.9))
                 }
-                if r.synthetic { continue }
                 groupRects.append(HitRect(rect: rowRect, source: r.source, key: r.key, done: false))
+                if r.synthetic { continue }   // 「其他」只能单击折叠 / 展开，没有右键条目菜单
                 rowRects.append(HitRect(rect: rowRect, source: r.source, key: r.key, done: false))
                 continue
             }
@@ -2242,7 +2252,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         ensureAnimTimer()
     }
 
-    func toggleFold(_ h: HitRect) { animateLayout { editItemLine(h.source, h.key) { L in if L.kind == .group { L.fold.toggle() }; return true } } }
+    func toggleFold(_ h: HitRect) {
+        if h.key == keyOtherGroup { animateLayout { cfg.otherFolded.toggle() }; saveConfig(); return }
+        animateLayout { editItemLine(h.source, h.key) { L in if L.kind == .group { L.fold.toggle() }; return true } } }
 
     // MARK: Item actions（任务 / 独立倒计时 / 分组）
 
