@@ -77,6 +77,9 @@ using namespace std::chrono;
 #define ID_HOVER_HIDE 25
 // 悬停隐藏延时预设（201..206）
 #define ID_HOVER_DELAY_FIRST 201
+// 暂停提醒（221..226）：暂停 30 分钟 / 1 小时 / 2 小时 / 到今天结束 / 直到手动恢复；恢复
+#define ID_PAUSE_FIRST 221
+#define ID_PAUSE_RESUME 226
 #define ID_REMINDER_CANCEL 21
 #define ID_NEW_COUNTDOWN 30
 #define ID_SHOW_HIDDEN 31
@@ -259,6 +262,13 @@ static const int PEEK_HOVER_ALPHA = 46; // 鼠标停在轻浮层上时
 static const int PEEK_GLANCE_SEC = 8;
 static const int kSurfaceLeadOpts[] = { 5, 10, 15, 30 };
 static const int kSurfaceEveryOpts[] = { 30, 45, 60, 0 };
+// 暂停提醒（配置键 PauseUntil）：0 = 未暂停，-1 = 直到手动恢复，其余 = 暂停到该时刻（epoch 秒）。
+//   暂停期间：不做定时轻浮现 / 临近截止浮现，到点也不弹提醒、不抖动；
+//   重复的截止时间 / 倒计时照常顺延到下一次（跳过暂停期间的那几次），
+//   不重复的截止时间暂不提醒，恢复后再补一次提醒。
+static long long g_pauseUntil = 0;
+static const int kPauseMinutes[] = { 30, 60, 120, -2, -1 };   // -2 = 到今天结束，-1 = 直到手动恢复
+static const wchar_t* kPauseLabels[] = { L"30 分钟", L"1 小时", L"2 小时", L"到今天结束", L"直到手动恢复" };
 
 #define MAX_LOADSTRING 100
 
@@ -1081,6 +1091,20 @@ static const int kTaskPresetCount = (int)(sizeof(kTaskPresetMinutes) / sizeof(kT
 
 static long long NowEpoch() { return (long long)std::time(nullptr); }
 
+void confWrite();
+// 提醒是否处于暂停中；定时暂停到期时自动恢复
+static bool RemindersPaused()
+{
+    if (g_pauseUntil == 0) return false;
+    if (g_pauseUntil > 0 && NowEpoch() >= g_pauseUntil) {
+        g_pauseUntil = 0;
+        g_lastGlance = NowEpoch();   // 恢复后从现在起重新计算定时轻浮现
+        confWrite();
+        return false;
+    }
+    return true;
+}
+
 static long long TimerElapsed(const TaskTimer& t)
 {
     long long e = t.accum + (t.start > 0 ? NowEpoch() - t.start : 0);
@@ -1573,6 +1597,11 @@ static void UpdatePeek(HWND hwnd)
     }
     long long now = NowEpoch();
     if (g_lastGlance == 0) g_lastGlance = now;   // 启动后先等一个完整间隔
+    if (RemindersPaused()) {                     // 暂停提醒：不浮现
+        g_lastGlance = now;
+        if (g_peekActive && !g_dragging && !g_contextMenuOpen) EndPeek(hwnd);
+        return;
+    }
     bool busy = UserIsBusy();
     bool upcoming = g_nextOpenDue > 0 && g_nextOpenDue - now <= (long long)g_surfaceLeadMin * 60;
     bool glance = false;
@@ -1627,6 +1656,8 @@ static void CheckDeadlines(HWND hwnd)
 
     long long nextDue = 0;
     bool openItems = false;
+    bool wasPaused = g_pauseUntil != 0;
+    bool paused = RemindersPaused();
     for (size_t i = 0; i < lines.size(); ++i) {
         LineInfo L = ParseLine(lines[i]);
         if ((L.kind == LK_TODO || L.kind == LK_COUNTDOWN) && !L.ok && !L.hide) openItems = true;
@@ -1635,6 +1666,7 @@ static void CheckDeadlines(HWND hwnd)
         size_t mi = meta(key, L.due);
         if (!L.ok && L.due > now && (nextDue == 0 || L.due < nextDue)) nextDue = L.due;
         if (L.ok || g_dueMeta[mi].fired || now < L.due) continue;
+        if (paused && L.repeat <= 0) continue;   // 暂停中：不重复的到点提醒留到恢复后再弹
         g_dueMeta[mi].fired = true;
         metaChanged = true;
 
@@ -1659,6 +1691,7 @@ static void CheckDeadlines(HWND hwnd)
             g_dueMeta[mj].fired = false;
             f.detail += L" · 下次 " + FormatDueShort(nd);
         }
+        if (paused) continue;                    // 暂停中：重复项静默顺延，不提醒
         fires.push_back(f);
     }
     size_t before = g_dueMeta.size();
@@ -1669,6 +1702,7 @@ static void CheckDeadlines(HWND hwnd)
     if (metaChanged) SaveDueMeta();
     g_nextOpenDue = nextDue;
     g_hasOpenItems = openItems;
+    if (wasPaused && !paused) RenderTip(hwnd);   // 定时暂停到期：去掉卡片上的「提醒已暂停」
     for (const auto& f : fires) StartCardAlert(hwnd, f.title, f.detail, f.key);
     UpdatePeek(hwnd);
 }
@@ -2480,6 +2514,15 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
     }
     AppendMenuW(hMenu, MF_STRING, ID_NEW_COUNTDOWN, L"新建倒计时…");
     if (g_alertActive) AppendMenuW(hMenu, MF_STRING, ID_REMINDER_CANCEL, L"停止提醒");
+    if (RemindersPaused()) {
+        std::wstring t = g_pauseUntil < 0 ? std::wstring(L"恢复提醒（已暂停）")
+                                          : L"恢复提醒（暂停至 " + FormatDueShort(g_pauseUntil) + L"）";
+        AppendMenuW(hMenu, MF_STRING, ID_PAUSE_RESUME, t.c_str());
+    } else {
+        HMENU hPause = CreatePopupMenu();
+        for (int i = 0; i < 5; ++i) AppendMenuW(hPause, MF_STRING, ID_PAUSE_FIRST + i, kPauseLabels[i]);
+        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hPause, L"暂停提醒");
+    }
     AppendMenuW(hMenu, MF_STRING | (g_showHidden ? MF_CHECKED : MF_UNCHECKED), ID_SHOW_HIDDEN, L"显示隐藏的条目");
     AppendMenuW(hMenu, MF_STRING | (g_sinkCompleted ? MF_CHECKED : MF_UNCHECKED), ID_SINK_DONE, L"已完成项沉底");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
@@ -2692,6 +2735,7 @@ void confWrite() {
     ofs << "HoverHideDelay: " << g_hoverHideDelayMs << std::endl;
     ofs << "SurfaceLead: " << g_surfaceLeadMin << std::endl;
     ofs << "SurfaceEvery: " << g_surfaceEveryMin << std::endl;
+    ofs << "PauseUntil: " << g_pauseUntil << std::endl;
     ofs << "ShowHidden: " << (g_showHidden ? 1 : 0) << std::endl;
     ofs << "SinkCompleted: " << (g_sinkCompleted ? 1 : 0) << std::endl;
     ofs << "DueDisplay: " << (g_dueShowAbsolute ? 1 : 0) << std::endl;
@@ -2995,6 +3039,15 @@ void RenderTip(HWND hwnd)
             std::stable_sort(todos.begin(), todos.end(), [](const TipRow& a, const TipRow& b) { return a.completed < b.completed; });
             for (size_t n = 0; n < slots.size(); ++n) rows[slots[n]] = todos[n];
         }
+    }
+
+    // 暂停提醒时在卡片底部用灰字标出
+    if (fileOk && RemindersPaused()) {
+        TipRow r;
+        r.type = RT_META;
+        r.text = g_pauseUntil < 0 ? std::wstring(L"提醒已暂停") : L"提醒已暂停 · 至 " + FormatDueShort(g_pauseUntil);
+        r.seg = 1 << 20;
+        rows.push_back(r);
     }
 
     auto measure = [&](const std::wstring& str, Font& f) -> RectF {
@@ -4664,6 +4717,27 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             confWrite();
             RenderTip(hWnd);
         }
+        if (LOWORD(wParam) >= ID_PAUSE_FIRST && LOWORD(wParam) < ID_PAUSE_FIRST + 5) {
+            int m = kPauseMinutes[LOWORD(wParam) - ID_PAUSE_FIRST];
+            long long now = NowEpoch();
+            if (m == -1) g_pauseUntil = -1;
+            else if (m == -2) {
+                std::tm t = LocalTm(now);
+                t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0; t.tm_mday += 1; t.tm_isdst = -1;
+                g_pauseUntil = (long long)std::mktime(&t);
+            } else g_pauseUntil = now + (long long)m * 60;
+            confWrite();
+            if (g_alertActive) StopCardAlert(hWnd);   // 正在提醒的也一并停下
+            EndPeek(hWnd);
+            RenderTip(hWnd);
+        }
+        if (LOWORD(wParam) == ID_PAUSE_RESUME) {
+            g_pauseUntil = 0;
+            g_lastGlance = NowEpoch();
+            confWrite();
+            CheckDeadlines(hWnd);   // 暂停期间到点的不重复提醒，现在补上
+            RenderTip(hWnd);
+        }
         if (LOWORD(wParam) == ID_REMINDER_CANCEL) {
             if (g_alertActive) {
                 DismissDueItem(g_alertTaskKey);
@@ -5115,6 +5189,9 @@ void readFromFile(int& x, int& y) {
         }
         else if (line.find("SurfaceEvery:") == 0) {
             try { g_surfaceEveryMin = (std::max)(0, std::stoi(line.substr(line.find(":") + 1))); } catch (...) {}
+        }
+        else if (line.find("PauseUntil:") == 0) {
+            try { g_pauseUntil = std::stoll(line.substr(line.find(":") + 1)); if (g_pauseUntil < -1) g_pauseUntil = 0; } catch (...) {}
         }
         else if (line.find("HoverHideDelay:") == 0) {
             try { g_hoverHideDelayMs = (std::max)(0, (std::min)(60000, std::stoi(line.substr(line.find(":") + 1)))); } catch (...) {}
