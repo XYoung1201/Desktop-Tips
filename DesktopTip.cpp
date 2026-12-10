@@ -2794,6 +2794,8 @@ struct TipRow {
     int seg = 0;           // 所在段（分组），已完成项只在段内沉底
     int depth = 0;         // 嵌套深度（用于缩进）
     double fade = 1.0;     // 隐藏项在「显示隐藏的条目」时淡显
+    bool orphan = false;   // 不在任何可见分组标题下（无分组，或分组被隐藏但本条 _SHOW）→ 归入「其他」
+    bool synthetic = false; // 程序生成的「其他」标题（不对应文件中的行，不可点击）
     bool hasDue = false;
     long long due = 0;
     // 分组
@@ -2998,6 +3000,7 @@ void RenderTip(HWND hwnd)
             r.seg = seg;
             r.depth = (int)stack.size();
             r.fade = (pinned && ancBlocked ? 1.0 : ancFade) * (L.hide ? 0.42 : 1.0);
+            r.orphan = isItem && (stack.empty() || (pinned && ancHidden && !g_showHidden));
             switch (L.kind) {
             case LK_BLANK: r.type = RT_SPACER; break;
             case LK_HEADING: r.type = RT_HEADING; r.text = ProcessPlaceholdersW(L.text); r.depth = 0; break;
@@ -3019,6 +3022,24 @@ void RenderTip(HWND hwnd)
                 break;
             }
             rows.push_back(r);
+        }
+
+        // 无分组的条目 + 分组隐藏但自身 _SHOW 的条目：合并到末尾的「其他」标题下，
+        // 与显示标题的分组区分开（仅在至少有一个可见分组标题时；只影响显示，不改文件）
+        bool anyGroup = false, anyOrphan = false;
+        for (const auto& r : rows) { if (r.type == RT_GROUP) anyGroup = true; if (r.orphan) anyOrphan = true; }
+        if (anyGroup && anyOrphan) {
+            std::vector<TipRow> kept, orphans;
+            for (auto& r : rows) (r.orphan ? orphans : kept).push_back(r);
+            seg++;
+            TipRow h;
+            h.type = RT_GROUP;
+            h.text = L"其他";
+            h.synthetic = true;
+            h.seg = seg;
+            kept.push_back(h);
+            for (auto& r : orphans) { r.depth = 0; r.seg = seg; kept.push_back(r); }
+            rows.swap(kept);
         }
     }
 
@@ -3390,7 +3411,10 @@ void RenderTip(HWND hwnd)
             chev.SetEndCap(LineCapRound);
             chev.SetLineJoin(LineJoinRound);
             float gcy = ry + r.h / 2.0f;
-            if (r.folded) {
+            if (r.synthetic) {
+                // 「其他」：短横线代替箭头，表示不可折叠
+                g.DrawLine(&chev, PointF(ccx - cs * 0.8f, gcy), PointF(ccx + cs * 0.8f, gcy));
+            } else if (r.folded) {
                 PointF pts[3] = { PointF(ccx - cs * 0.45f, gcy - cs), PointF(ccx + cs * 0.55f, gcy), PointF(ccx - cs * 0.45f, gcy + cs) };
                 g.DrawLines(&chev, pts, 3);
             } else {
@@ -3404,6 +3428,7 @@ void RenderTip(HWND hwnd)
                 if (r.nearestDue > 0 && r.nearestDue <= nowE) sc = coral;
                 drawText(r.summary, fMeta, rightX - sb.Width, ry + (r.h - sb.Height) / 2.0f, Faded(sc, fd * 0.9));
             }
+            if (r.synthetic) continue;
             RECT rc = { (LONG)rowL, (LONG)rowT, (LONG)rowR, (LONG)(rowT + rowHt) };
             g_groupHitRects.push_back({ rc, r.sourceIndex, r.key, false });
             g_rowHitRects.push_back({ rc, r.sourceIndex, r.key, false });
