@@ -11,7 +11,7 @@ let sideApple = 0, sideGoogle = 1, sideCount = 2
 struct SyncValues { var title = ""; var done = false; var due = 0 }
 struct SyncLocalItem { var line: Int; var text: String; var done: Bool; var due: Int }
 struct SyncRemoteItem { var id: String; var title: String; var done: Bool; var due: Int }
-struct SyncRecord { var text = ""; var done = false; var due = 0; var ids = ["", ""] }
+struct SyncRecord { var text = ""; var done = false; var due = 0; var ids = ["", ""]; var list = "" }
 enum SyncOpKind { case add, update, delete }
 struct SyncLocalOp { var kind: SyncOpKind; var line: Int; var v: SyncValues }
 struct SyncRemoteOp { var kind: SyncOpKind; var id: String; var v: SyncValues; var record: Int }
@@ -159,7 +159,7 @@ func planSync(_ inp: SyncInput) -> SyncPlan {
     return p
 }
 
-// MARK: - Records file（与 Windows 版同格式：done \t due \t appleId \t googleId \t text）
+// MARK: - Records file（与 Windows 版同格式：done \t due \t appleId \t googleId \t list \t text）
 
 let syncRecordsURL = supportDir.appendingPathComponent("reminders")
 let googleTokenURL = supportDir.appendingPathComponent("google_token")
@@ -171,86 +171,86 @@ func syncCleanText(_ s: String) -> String {
 func loadSyncRecords() -> [SyncRecord] {
     guard let s = try? String(contentsOf: syncRecordsURL, encoding: .utf8) else { return [] }
     return s.split(separator: "\n").compactMap { line in
-        let f = line.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
-        guard f.count == 5 else { return nil }
-        return SyncRecord(text: f[4], done: f[0] == "1", due: Int(f[1]) ?? 0, ids: [f[2], f[3]])
+        let f = line.split(separator: "\t", maxSplits: 5, omittingEmptySubsequences: false).map(String.init)
+        guard f.count == 6 else { return nil }   // 旧版（单一列表）记录直接丢弃，按标题重新对应
+        return SyncRecord(text: f[5], done: f[0] == "1", due: Int(f[1]) ?? 0, ids: [f[2], f[3]], list: f[4])
     }
 }
 
 func saveSyncRecords(_ rs: [SyncRecord]) {
-    let s = rs.map { "\($0.done ? 1 : 0)\t\($0.due)\t\($0.ids[0])\t\($0.ids[1])\t\(syncCleanText($0.text))\n" }.joined()
+    let s = rs.map { "\($0.done ? 1 : 0)\t\($0.due)\t\($0.ids[0])\t\($0.ids[1])\t\(syncCleanText($0.list))\t\(syncCleanText($0.text))\n" }.joined()
     try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
     try? s.write(to: syncRecordsURL, atomically: true, encoding: .utf8)
 }
 
-// MARK: - Local side（TODO.txt 中的同步分组）
+// MARK: - Local side：每个一级分组（## 名称）对应一个同名列表，不在分组里的待办对应默认列表
 
-struct SyncScope { var items: [SyncLocalItem] = []; var groupLine = -1; var insertAt = -1 }
+struct SyncBucket { var name: String; var items: [SyncLocalItem] = []; var insertAt: Int }
 
-/// all = true：整个文件的待办都参与同步；否则只取分组内直属的待办（不含子分组里的）。
-/// insertAt = 从手机新建的条目插入的位置（同步分组末尾；分组不存在时为 -1，届时在文件末尾新建分组）
-func scanSyncGroup(_ lines: [String], _ name: String, all: Bool = false) -> SyncScope {
-    var sc = SyncScope()
-    func taskItem(_ i: Int, _ L: LineInfo) -> SyncLocalItem? {
-        let t = trimmed(L.text)
-        guard L.kind == .todo, !t.isEmpty, !t.contains("{{") else { return nil }
-        return SyncLocalItem(line: i, text: t, done: L.ok, due: L.hasDue ? L.due : 0)
+/// 返回按出现顺序排列的分组；insertAt = 从手机新建的条目插入的位置（该分组最后一条待办之后）
+func scanSyncBuckets(_ lines: [String], defaultList: String) -> [SyncBucket] {
+    var buckets: [SyncBucket] = []
+    var index: [String: Int] = [:]
+    var current: String? = nil
+    var firstGroupLine = -1
+    func bucket(_ name: String, _ insertAt: Int) -> Int {
+        if let k = index[name] { return k }
+        buckets.append(SyncBucket(name: name, insertAt: insertAt)); index[name] = buckets.count - 1
+        return buckets.count - 1
     }
-    if all {
-        var groupSc = scanSyncGroup(lines, name, all: false)
-        groupSc.items = lines.indices.compactMap { taskItem($0, parseLine(lines[$0])) }
-        return groupSc
-    }
-    guard let gi = lines.indices.first(where: { let L = parseLine(lines[$0]); return L.kind == .group && trimmed(L.text) == name }) else { return sc }
-    let gl = parseLine(lines[gi]).level
-    sc.groupLine = gi; sc.insertAt = gi + 1
-    var nested = 0   // 当前子分组的层级（0 = 不在子分组中）
-    var i = gi + 1
-    while i < lines.count {
-        let L = parseLine(lines[i])
-        if L.kind == .heading { break }
-        if L.kind == .group {
-            if L.level <= gl { break }
-            if nested == 0 || L.level < nested { nested = L.level }
-        } else if L.kind == .groupEnd {
-            if L.level <= gl { break }
-            if nested > 0 && L.level <= nested { nested = 0 }
-        } else if nested == 0, let it = taskItem(i, L) {
-            sc.items.append(it)
-            sc.insertAt = i + 1
+    for (i, raw) in lines.enumerated() {
+        let L = parseLine(raw)
+        switch L.kind {
+        case .heading: current = nil
+        case .groupEnd: if L.level <= 1 { current = nil }
+        case .group:
+            if L.level <= 1 {
+                let name = syncCleanText(L.text)
+                current = name
+                if firstGroupLine < 0 { firstGroupLine = i }
+                _ = bucket(name, i + 1)
+            }
+        case .todo:
+            let t = trimmed(L.text)
+            guard !t.isEmpty, !t.contains("{{") else { break }
+            let k = bucket(current ?? defaultList, i)
+            buckets[k].items.append(SyncLocalItem(line: i, text: t, done: L.ok, due: L.hasDue ? L.due : 0))
+            buckets[k].insertAt = i + 1
+        default: break
         }
-        i += 1
     }
-    return sc
+    if index[defaultList] == nil {
+        // 没有未分组的待办：新条目放在第一个分组之前（没有分组就放到文件末尾）
+        var pos = firstGroupLine >= 0 ? firstGroupLine : lines.count
+        while pos > 0 && trimmed(lines[pos - 1]).isEmpty { pos -= 1 }
+        _ = bucket(defaultList, pos)
+    }
+    return buckets
 }
 
-func applyLocalOps(_ lines: [String], _ sc: SyncScope, _ ops: [SyncLocalOp], group: String) -> [String] {
+/// add 操作的 line 字段是插入位置
+func applyLocalOps(_ lines: [String], _ ops: [SyncLocalOp]) -> [String] {
     func fill(_ L: inout LineInfo, _ v: SyncValues) {
         L.text = syncCleanText(v.title); L.ok = v.done
         if v.due > 0 { L.hasDue = true; L.due = v.due } else { L.hasDue = false; L.repeatSec = 0 }
     }
-    var updates: [Int: SyncValues] = [:], deletes = Set<Int>(), adds: [String] = []
+    var updates: [Int: SyncValues] = [:], deletes = Set<Int>(), adds: [Int: [String]] = [:]
     for op in ops {
         switch op.kind {
         case .update: updates[op.line] = op.v
         case .delete: deletes.insert(op.line)
         case .add:
-            var L = LineInfo(); L.kind = .todo; L.lead = "- "; fill(&L, op.v); adds.append(formatLine(L))
+            var L = LineInfo(); L.kind = .todo; L.lead = "- "; fill(&L, op.v)
+            adds[op.line, default: []].append(formatLine(L))
         }
     }
     var out: [String] = []
     for (i, line) in lines.enumerated() {
-        if i == sc.insertAt { out += adds }
+        out += adds[i] ?? []
         if deletes.contains(i) { continue }
         if let v = updates[i] { var L = parseLine(line); fill(&L, v); out.append(formatLine(L)) } else { out.append(line) }
     }
-    if sc.insertAt >= lines.count && sc.groupLine >= 0 { out += adds }
-    if sc.groupLine < 0 && !adds.isEmpty {
-        while let last = out.last, trimmed(last).isEmpty { out.removeLast() }
-        if !out.isEmpty { out.append("") }
-        out.append("## " + group)
-        out += adds
-    }
+    out += adds[lines.count] ?? []
     return out
 }
 
@@ -426,18 +426,22 @@ final class GoogleTasks {
     static let pathAllowed: CharacterSet = { var c = CharacterSet.alphanumerics; c.insert(charactersIn: "-._~"); return c }()
     static func seg(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: pathAllowed) ?? s }
 
-    /// 按名称找任务列表，没有就新建
-    func listId(_ name: String) throws -> String {
-        var token = ""
+    /// 全部任务列表：名称 → id（同名取第一个）
+    func lists() throws -> [String: String] {
+        var out: [String: String] = [:], token = ""
         repeat {
             var q = [URLQueryItem(name: "maxResults", value: "100")]
             if !token.isEmpty { q.append(URLQueryItem(name: "pageToken", value: token)) }
             let j = try call("GET", "users/@me/lists", query: q)
-            for it in j["items"] as? [[String: Any]] ?? [] where (it["title"] as? String) == name {
-                if let id = it["id"] as? String { return id }
+            for it in j["items"] as? [[String: Any]] ?? [] {
+                if let t = it["title"] as? String, let id = it["id"] as? String, out[syncCleanText(t)] == nil { out[syncCleanText(t)] = id }
             }
             token = j["nextPageToken"] as? String ?? ""
         } while !token.isEmpty
+        return out
+    }
+
+    func createList(_ name: String) throws -> String {
         let j = try call("POST", "users/@me/lists", body: ["title": name])
         guard let id = j["id"] as? String else { throw SyncError.msg("无法创建 Google 任务列表") }
         return id
@@ -508,8 +512,7 @@ final class AppleReminders {
         return granted
     }
 
-    func calendar(_ name: String) throws -> EKCalendar {
-        if let c = store.calendars(for: .reminder).first(where: { $0.title == name }) { return c }
+    func createCalendar(_ name: String) throws -> EKCalendar {
         let c = EKCalendar(for: .reminder, eventStore: store)
         c.title = name
         guard let src = store.defaultCalendarForNewReminders()?.source ?? store.sources.first(where: { $0.sourceType == .local }) else {
@@ -520,10 +523,10 @@ final class AppleReminders {
         return c
     }
 
-    func fetch(_ cal: EKCalendar) -> [EKReminder] {
+    func fetch(_ cals: [EKCalendar]) -> [EKReminder] {
         let sem = DispatchSemaphore(value: 0)
         var out: [EKReminder] = []
-        store.fetchReminders(matching: store.predicateForReminders(in: [cal])) { r in out = r ?? []; sem.signal() }
+        store.fetchReminders(matching: store.predicateForReminders(in: cals)) { r in out = r ?? []; sem.signal() }
         sem.wait()
         return out
     }
@@ -619,83 +622,115 @@ final class ReminderSync {
         guard let data = FileManager.default.contents(atPath: c.todoPath) else { return "读不到 TODO 文件" }
         let original = decodeText(data)
         let lines = splitLines(original)
-        let sc = scanSyncGroup(lines, c.syncGroup, all: c.syncAllTasks)
+        let buckets = scanSyncBuckets(lines, defaultList: c.syncList)
+        let names = Set(buckets.map { $0.name })
+        let allRecords = loadSyncRecords()
 
-        var inp = SyncInput()
-        inp.local = sc.items
-        inp.records = loadSyncRecords()
-
-        var appleCal: EKCalendar?
-        var appleById: [String: EKReminder] = [:]
+        // 苹果：找出与分组同名的列表，一次读出其中的提醒
+        var appleOK = false
+        var appleCals: [String: EKCalendar] = [:]
+        var appleItems: [String: [EKReminder]] = [:]
         if let apple {
             if apple.requestAccess() {
-                do {
-                    let cal = try apple.calendar(c.syncList)
-                    appleCal = cal
-                    for r in apple.fetch(cal) {
+                appleOK = true
+                for cal in apple.store.calendars(for: .reminder) where names.contains(cal.title) && appleCals[cal.title] == nil {
+                    appleCals[cal.title] = cal
+                }
+                if !appleCals.isEmpty {
+                    for r in apple.fetch(Array(appleCals.values)) {
+                        guard let t = r.calendar?.title, appleCals[t]?.calendarIdentifier == r.calendar?.calendarIdentifier else { continue }
+                        appleItems[t, default: []].append(r)
+                    }
+                }
+            } else {
+                errors.append("没有「提醒事项」权限：请在 系统设置 → 隐私与安全性 → 提醒事项 中允许 DesktopTip")
+            }
+        }
+        // Google：读出全部任务列表
+        var googleOK = false
+        var googleLists: [String: String] = [:]
+        if let google {
+            do { googleLists = try google.lists(); googleOK = true } catch { errors.append(errText(error)) }
+        }
+        guard appleOK || googleOK else { return errors.joined(separator: "；") }
+
+        var newRecords = allRecords.filter { !names.contains($0.list) }   // 分组已不存在的记录原样保留
+        var localOps: [SyncLocalOp] = []
+        var opFailed = false   // 有远端操作失败时不保存快照，下一轮重新合并（按标题认领已成功新建的条目）
+        var appleChanged = false
+
+        for b in buckets {
+            var inp = SyncInput()
+            inp.local = b.items
+            inp.records = allRecords.filter { $0.list == b.name }
+            var appleById: [String: EKReminder] = [:]
+            var cal: EKCalendar? = nil
+            if let apple, appleOK {
+                cal = appleCals[b.name]
+                if cal == nil && !b.items.isEmpty {
+                    do { cal = try apple.createCalendar(b.name); appleCals[b.name] = cal } catch { errors.append("苹果提醒事项：" + errText(error)) }
+                }
+                if cal != nil {
+                    for r in appleItems[b.name] ?? [] {
                         let t = syncCleanText(r.title ?? "")
                         if t.isEmpty { continue }
                         appleById[r.calendarItemIdentifier] = r
                         inp.remote[sideApple].append(SyncRemoteItem(id: r.calendarItemIdentifier, title: t, done: r.isCompleted, due: AppleReminders.due(of: r)))
                     }
                     inp.sideOn[sideApple] = true
-                } catch { errors.append("苹果提醒事项：" + errText(error)) }
-            } else {
-                errors.append("没有「提醒事项」权限：请在 系统设置 → 隐私与安全性 → 提醒事项 中允许 DesktopTip")
-            }
-        }
-        var gList = ""
-        if let google {
-            do {
-                gList = try google.listId(c.syncList)
-                inp.remote[sideGoogle] = try google.tasks(gList)
-                inp.sideOn[sideGoogle] = true
-            } catch { errors.append(errText(error)) }
-        }
-        guard inp.sideOn.contains(true) else { return errors.joined(separator: "；") }
-
-        var plan = planSync(inp)
-        var opFailed = false   // 有远端操作失败时不保存快照，下一轮重新合并（按标题认领已成功新建的条目）
-
-        // 远端
-        if let apple, let cal = appleCal {
-            var changed = false
-            for op in plan.remote[sideApple] {
-                switch op.kind {
-                case .add:
-                    let r = EKReminder(eventStore: apple.store)
-                    r.calendar = cal
-                    apple.fill(r, op.v)
-                    do { try apple.store.save(r, commit: false); plan.records[op.record].ids[sideApple] = r.calendarItemIdentifier; changed = true }
-                    catch { errors.append("新建提醒失败：\(error.localizedDescription)"); opFailed = true }
-                case .update:
-                    guard let r = appleById[op.id] else { continue }
-                    apple.fill(r, op.v)
-                    do { try apple.store.save(r, commit: false); changed = true } catch { errors.append("更新提醒失败：\(error.localizedDescription)"); opFailed = true }
-                case .delete:
-                    guard let r = appleById[op.id] else { continue }
-                    do { try apple.store.remove(r, commit: false); changed = true } catch { errors.append("删除提醒失败：\(error.localizedDescription)"); opFailed = true }
                 }
             }
-            if changed {
-                do { try apple.store.commit() } catch { errors.append("保存提醒事项失败：\(error.localizedDescription)"); opFailed = true }
-            }
-        }
-        if let google, inp.sideOn[sideGoogle] {
-            for op in plan.remote[sideGoogle] {
+            var gList = ""
+            if let google, googleOK {
                 do {
-                    switch op.kind {
-                    case .add: plan.records[op.record].ids[sideGoogle] = try google.add(gList, op.v)
-                    case .update: try google.update(gList, op.id, op.v)
-                    case .delete: try google.delete(gList, op.id)
-                    }
-                } catch { errors.append(errText(error)); opFailed = true; break }
+                    if let id = googleLists[b.name] { gList = id }
+                    else if !b.items.isEmpty { gList = try google.createList(b.name); googleLists[b.name] = gList }
+                    if !gList.isEmpty { inp.remote[sideGoogle] = try google.tasks(gList); inp.sideOn[sideGoogle] = true }
+                } catch { errors.append(errText(error)) }
             }
+            guard inp.sideOn.contains(true) else { newRecords += inp.records; continue }
+
+            var plan = planSync(inp)
+            if let apple, let cal, inp.sideOn[sideApple] {
+                for op in plan.remote[sideApple] {
+                    switch op.kind {
+                    case .add:
+                        let r = EKReminder(eventStore: apple.store)
+                        r.calendar = cal
+                        apple.fill(r, op.v)
+                        do { try apple.store.save(r, commit: false); plan.records[op.record].ids[sideApple] = r.calendarItemIdentifier; appleChanged = true }
+                        catch { errors.append("新建提醒失败：\(error.localizedDescription)"); opFailed = true }
+                    case .update:
+                        guard let r = appleById[op.id] else { continue }
+                        apple.fill(r, op.v)
+                        do { try apple.store.save(r, commit: false); appleChanged = true } catch { errors.append("更新提醒失败：\(error.localizedDescription)"); opFailed = true }
+                    case .delete:
+                        guard let r = appleById[op.id] else { continue }
+                        do { try apple.store.remove(r, commit: false); appleChanged = true } catch { errors.append("删除提醒失败：\(error.localizedDescription)"); opFailed = true }
+                    }
+                }
+            }
+            if let google, inp.sideOn[sideGoogle] {
+                for op in plan.remote[sideGoogle] {
+                    do {
+                        switch op.kind {
+                        case .add: plan.records[op.record].ids[sideGoogle] = try google.add(gList, op.v)
+                        case .update: try google.update(gList, op.id, op.v)
+                        case .delete: try google.delete(gList, op.id)
+                        }
+                    } catch { errors.append(errText(error)); opFailed = true; break }
+                }
+            }
+            for var r in plan.records { r.list = b.name; newRecords.append(r) }
+            for var op in plan.local { if op.kind == .add { op.line = b.insertAt }; localOps.append(op) }
+        }
+        if let apple, appleChanged {
+            do { try apple.store.commit() } catch { errors.append("保存提醒事项失败：\(error.localizedDescription)"); opFailed = true }
         }
 
         // 本地：写入前确认文件在此期间没被改过；改过就不保存快照，下一轮重新合并（远端操作可重复，安全）
-        if !plan.local.isEmpty {
-            let newLines = applyLocalOps(lines, sc, plan.local, group: c.syncGroup)
+        if !localOps.isEmpty {
+            let newLines = applyLocalOps(lines, localOps)
             var wrote = false
             DispatchQueue.main.sync {
                 guard let d = FileManager.default.contents(atPath: c.todoPath), decodeText(d) == original else { return }
@@ -703,7 +738,7 @@ final class ReminderSync {
             }
             if !wrote { DispatchQueue.main.async { self.pending = true }; return errors.joined(separator: "；") }
         }
-        if !opFailed { saveSyncRecords(plan.records) }
+        if !opFailed { saveSyncRecords(newRecords) }
         return errors.joined(separator: "；")
     }
 
@@ -746,13 +781,13 @@ final class ReminderSync {
 
 final class SyncSettingsDialog: NSObject {
     let alert = NSAlert()
-    let groupField = NSTextField(), listField = NSTextField(), idField = NSTextField(), secretField = NSSecureTextField()
+    let listField = NSTextField(), idField = NSTextField(), secretField = NSSecureTextField()
     let everyField = NSTextField()
 
     override init() {
         super.init()
         alert.messageText = "提醒事项同步设置"
-        alert.informativeText = "TODO.txt 里的待办（或只取「## 分组名」下的，见菜单「同步全部待办」）会与苹果提醒事项和 Google Tasks 中同名的列表双向同步（勾选完成、截止时间、增删改）；手机上新建的提醒放进该分组。Google 需要你自己的 OAuth 客户端（桌面应用类型），步骤见 README。"
+        alert.informativeText = "TODO.txt 里每个一级分组（## 名称）对应提醒事项和 Google Tasks 中的同名列表，不在分组里的待办对应下面的默认列表；勾选完成、截止时间、增删改双向同步。Google 需要你自己的 OAuth 客户端（桌面应用类型），步骤见 README。"
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "保存并登录 Google")
         alert.addButton(withTitle: "取消")
@@ -765,14 +800,13 @@ final class SyncSettingsDialog: NSObject {
             f.frame = NSRect(x: 0, y: y + 20, width: W, height: 24); f.stringValue = val; f.placeholderString = ph
             v.addSubview(f); y += 52
         }
-        row("TODO 中的分组名", groupField, cfg.syncGroup)
-        row("提醒事项 / Google Tasks 列表名", listField, cfg.syncList)
+        row("未分组待办对应的列表名", listField, cfg.syncList)
         row("自动同步间隔（分钟）", everyField, "\(cfg.syncEvery)")
         row("Google OAuth 客户端 ID", idField, cfg.googleClientId, "xxxx.apps.googleusercontent.com")
         row("Google OAuth 客户端密钥", secretField, cfg.googleClientSecret)
         v.setFrameSize(NSSize(width: W, height: y))
         alert.accessoryView = v
-        alert.window.initialFirstResponder = groupField
+        alert.window.initialFirstResponder = listField
     }
 
     /// 返回 0 = 取消，1 = 保存，2 = 保存并登录
@@ -780,8 +814,7 @@ final class SyncSettingsDialog: NSObject {
         NSApp.activate(ignoringOtherApps: true)
         let r = alert.runModal()
         if r == .alertThirdButtonReturn { return 0 }
-        let g = trimmed(groupField.stringValue), l = trimmed(listField.stringValue)
-        if !g.isEmpty { cfg.syncGroup = g }
+        let l = trimmed(listField.stringValue)
         if !l.isEmpty { cfg.syncList = l }
         cfg.syncEvery = max(1, min(1440, Int(trimmed(everyField.stringValue)) ?? cfg.syncEvery))
         cfg.googleClientId = trimmed(idField.stringValue)

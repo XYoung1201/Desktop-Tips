@@ -36,9 +36,7 @@ struct Config {
     // 提醒事项同步（见 Sync.swift）
     var syncApple = false        // 与苹果「提醒事项」同步
     var syncGoogle = false       // 与 Google Tasks 同步
-    var syncAllTasks = true      // true = 全部待办参与同步；false = 只同步 syncGroup 分组
-    var syncGroup = "提醒事项"   // 手机上新建的提醒放进的分组（只同步分组时也是参与同步的分组）
-    var syncList = "DesktopTip"  // 苹果提醒事项 / Google Tasks 里对应的列表名
+    var syncList = "DesktopTip"  // 不在分组里的待办对应的列表名（每个 ## 分组对应同名列表）
     var syncEvery = 5            // 自动同步间隔（分钟）
     var googleClientId = ""
     var googleClientSecret = ""
@@ -81,8 +79,6 @@ struct Config {
             case "SinkCompleted": c.sinkCompleted = n != 0
             case "SyncApple": c.syncApple = n != 0
             case "SyncGoogle": c.syncGoogle = n != 0
-            case "SyncGroup": if !val.isEmpty { c.syncGroup = val }
-            case "SyncAllTasks": c.syncAllTasks = n != 0
             case "SyncList": if !val.isEmpty { c.syncList = val }
             case "SyncEvery": c.syncEvery = max(1, min(1440, n))
             case "GoogleClientId": c.googleClientId = val
@@ -105,8 +101,8 @@ struct Config {
         out += "HoverHide: \(hoverHide ? 1 : 0)\nShowHidden: \(showHidden ? 1 : 0)\nSinkCompleted: \(sinkCompleted ? 1 : 0)\n"
         out += "DueDisplay: \(dueShowAbsolute ? 1 : 0)\nDueInputMode: \(dueInputMode)\n"
         out += "SurfaceLead: \(surfaceLead)\nSurfaceEvery: \(surfaceEvery)\nHoverHideDelay: \(hoverHideDelay)\n"
-        out += "SyncApple: \(syncApple ? 1 : 0)\nSyncGoogle: \(syncGoogle ? 1 : 0)\nSyncGroup: \(syncGroup)\nSyncList: \(syncList)\n"
-        out += "SyncAllTasks: \(syncAllTasks ? 1 : 0)\nSyncEvery: \(syncEvery)\nGoogleClientId: \(googleClientId)\nGoogleClientSecret: \(googleClientSecret)\n"
+        out += "SyncApple: \(syncApple ? 1 : 0)\nSyncGoogle: \(syncGoogle ? 1 : 0)\nSyncList: \(syncList)\n"
+        out += "SyncEvery: \(syncEvery)\nGoogleClientId: \(googleClientId)\nGoogleClientSecret: \(googleClientSecret)\n"
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         try? out.write(to: configURL, atomically: true, encoding: .utf8)
     }
@@ -2059,7 +2055,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         sync.addItem(.separator())
         add(sync, "同步苹果提醒事项", #selector(toggleSyncApple), checked: cfg.syncApple)
         add(sync, "同步 Google Tasks", #selector(toggleSyncGoogle), checked: cfg.syncGoogle && rs.googleSignedIn)
-        add(sync, "同步全部待办（取消则只同步「\(cfg.syncGroup)」分组）", #selector(toggleSyncAll), checked: cfg.syncAllTasks)
         if rs.googleSignedIn { add(sync, "退出 Google 登录", #selector(googleSignOut)) }
         else { add(sync, "登录 Google…", #selector(googleSignIn)) }
         sync.addItem(.separator())
@@ -2079,7 +2074,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     // MARK: Reminders sync
 
     @objc func syncNowAction() { ReminderSync.shared.syncNow() }
-    @objc func toggleSyncAll() { cfg.syncAllTasks.toggle(); saveConfig(); ReminderSync.shared.syncNow() }
     @objc func toggleSyncApple() {
         cfg.syncApple.toggle(); saveConfig()
         if cfg.syncApple { ReminderSync.shared.syncNow() }

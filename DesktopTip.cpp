@@ -87,7 +87,6 @@ using namespace std::chrono;
 #define ID_SYNC_LOGIN 303
 #define ID_SYNC_LOGOUT 304
 #define ID_SYNC_SETTINGS 305
-#define ID_SYNC_ALL 306
 #define ID_TASK_DELETE 120        // 删除任务（会同步删除提醒事项 / Google Tasks 中的对应条目）
 
 #define ID_TASK_CD_FIRST 101      // 101..108 = 快速倒计时（换算成截止时间）
@@ -165,9 +164,7 @@ static int  g_dueInputMode = 1;                 // 倒计时对话框默认页�
 static bool g_sinkCompleted = false;            // 勾选完成后是否把已完成项沉到段末，配置键 SinkCompleted（默认不移动）
 // 提醒事项同步（Google Tasks；苹果提醒事项只在 macOS 版）
 static bool g_syncGoogle = false;               // 配置键 SyncGoogle
-static bool g_syncAllTasks = true;              // 配置键 SyncAllTasks：全部待办参与同步（0 = 只同步 SyncGroup 分组）
-static std::wstring g_syncGroup = L"提醒事项";  // 配置键 SyncGroup：手机上新建的提醒放进的分组
-static std::wstring g_syncList = L"DesktopTip"; // 配置键 SyncList：Google Tasks 中对应的列表名
+static std::wstring g_syncList = L"DesktopTip"; // 配置键 SyncList：不在分组里的待办对应的列表（每个 ## 分组对应同名列表）
 static int g_syncEvery = 5;                     // 配置键 SyncEvery：自动同步间隔（分钟）
 static std::string g_googleClientId;            // 配置键 GoogleClientId
 static std::string g_googleClientSecret;        // 配置键 GoogleClientSecret
@@ -2700,8 +2697,6 @@ void confWrite() {
     ofs << "DueDisplay: " << (g_dueShowAbsolute ? 1 : 0) << std::endl;
     ofs << "DueInputMode: " << g_dueInputMode << std::endl;
     ofs << "SyncGoogle: " << (g_syncGoogle ? 1 : 0) << std::endl;
-    ofs << "SyncAllTasks: " << (g_syncAllTasks ? 1 : 0) << std::endl;
-    ofs << "SyncGroup: " << WideToUtf8(g_syncGroup) << std::endl;
     ofs << "SyncList: " << WideToUtf8(g_syncList) << std::endl;
     ofs << "SyncEvery: " << g_syncEvery << std::endl;
     ofs << "GoogleClientId: " << g_googleClientId << std::endl;
@@ -3593,17 +3588,18 @@ static std::vector<rsync::Record> LoadSyncRecords()
     for (const std::wstring& line : SplitLinesW(SyncU2W(bytes))) {
         std::vector<std::wstring> p;
         size_t st = 0;
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 5; ++k) {
             size_t t = line.find(L'\t', st);
             if (t == std::wstring::npos) break;
             p.push_back(line.substr(st, t - st)); st = t + 1;
         }
-        if (p.size() != 4) continue;
+        if (p.size() != 5) continue;     // 旧版（单一列表）记录直接丢弃，按标题重新对应
         rsync::Record r;
         r.done = p[0] == L"1";
         r.due = _wtoi64(p[1].c_str());
         r.id[rsync::APPLE] = p[2];
         r.id[rsync::GOOGLE] = p[3];
+        r.list = p[4];
         r.text = line.substr(st);
         out.push_back(r);
     }
@@ -3614,7 +3610,8 @@ static void SaveSyncRecords(const std::vector<rsync::Record>& rs)
 {
     std::wstring s;
     for (const auto& r : rs)
-        s += std::wstring(r.done ? L"1" : L"0") + L"\t" + std::to_wstring(r.due) + L"\t" + r.id[0] + L"\t" + r.id[1] + L"\t" + SyncCleanText(r.text) + L"\n";
+        s += std::wstring(r.done ? L"1" : L"0") + L"\t" + std::to_wstring(r.due) + L"\t" + r.id[0] + L"\t" + r.id[1] + L"\t" +
+             SyncCleanText(r.list) + L"\t" + SyncCleanText(r.text) + L"\n";
     std::ofstream f(SYNC_RECORDS_PATH, std::ios::binary | std::ios::trunc);
     std::string b = SyncW2U(s);
     f.write(b.data(), (std::streamsize)b.size());
@@ -3839,15 +3836,24 @@ struct GoogleClient {
         throw SyncFail{ L"Google Tasks 请求失败：" + (!m.empty() ? SyncU2W(m) : !r.error.empty() ? r.error : L"HTTP " + std::to_wstring(r.status)) };
     }
 
-    std::string ListId(const std::wstring& name) {
-        std::string want = SyncW2U(name), token;
+    // 全部任务列表：名称 → id（同名取第一个）
+    std::unordered_map<std::wstring, std::string> Lists() {
+        std::unordered_map<std::wstring, std::string> out;
+        std::string token;
         do {
             JVal j = Call(L"GET", "users/@me/lists?maxResults=100" + (token.empty() ? "" : "&pageToken=" + UrlEncode(token)));
             if (const JVal* items = j.get("items"))
-                for (const JVal& it : items->a) if (it.str("title") == want) return it.str("id");
+                for (const JVal& it : items->a) {
+                    std::wstring t = SyncCleanText(SyncU2W(it.str("title")));
+                    if (!it.str("id").empty() && !out.count(t)) out[t] = it.str("id");
+                }
             token = j.str("nextPageToken");
         } while (!token.empty());
-        JVal j = Call(L"POST", "users/@me/lists", "{\"title\":" + JQuote(want) + "}");
+        return out;
+    }
+
+    std::string CreateList(const std::wstring& name) {
+        JVal j = Call(L"POST", "users/@me/lists", "{\"title\":" + JQuote(SyncW2U(name)) + "}");
         if (j.str("id").empty()) throw SyncFail{ L"无法创建 Google 任务列表" };
         return j.str("id");
     }
@@ -4012,51 +4018,50 @@ static void GoogleLogin(const std::string& clientId, const std::string& clientSe
 }
 
 // ---------------------------------------------------------------- TODO 文件中的同步分组
-struct SyncScope { std::vector<rsync::LocalItem> items; int groupLine = -1; int insertAt = -1; };
+// 每个一级分组（## 名称）对应一个同名列表；不在分组里的待办对应默认列表
+struct SyncBucket { std::wstring name; std::vector<rsync::LocalItem> items; int insertAt = 0; };
 
-static bool SyncTaskItem(int i, const LineInfo& L, rsync::LocalItem& it)
+// 按出现顺序返回各分组；insertAt = 从手机新建的条目插入的位置（该分组最后一条待办之后）
+static std::vector<SyncBucket> ScanSyncBuckets(const std::vector<std::wstring>& lines, const std::wstring& defaultList)
 {
-    std::wstring t = TrimCopy(L.text);
-    if (L.kind != LK_TODO || t.empty() || t.find(L"{{") != std::wstring::npos) return false;
-    it.line = i; it.text = t; it.done = L.ok; it.due = L.hasDue ? L.due : 0;
-    return true;
-}
-
-// all = true：整个文件的待办都参与同步；否则只取分组内直属的待办。insertAt = 手机上新建的条目插入的位置
-static SyncScope ScanSyncGroup(const std::vector<std::wstring>& lines, const std::wstring& name, bool all = false)
-{
-    SyncScope sc;
-    if (all) {
-        sc = ScanSyncGroup(lines, name, false);
-        sc.items.clear();
-        rsync::LocalItem it;
-        for (int i = 0; i < (int)lines.size(); ++i) if (SyncTaskItem(i, ParseLine(lines[i]), it)) sc.items.push_back(it);
-        return sc;
-    }
-    int gi = -1;
+    std::vector<SyncBucket> bs;
+    std::unordered_map<std::wstring, int> index;
+    auto bucket = [&](const std::wstring& name, int insertAt) -> int {
+        auto f = index.find(name);
+        if (f != index.end()) return f->second;
+        SyncBucket b; b.name = name; b.insertAt = insertAt;
+        bs.push_back(b); index[name] = (int)bs.size() - 1;
+        return (int)bs.size() - 1;
+    };
+    bool inGroup = false;
+    std::wstring current;
+    int firstGroupLine = -1;
     for (int i = 0; i < (int)lines.size(); ++i) {
         LineInfo L = ParseLine(lines[i]);
-        if (L.kind == LK_GROUP && TrimCopy(L.text) == name) { gi = i; break; }
-    }
-    if (gi < 0) return sc;
-    int gl = ParseLine(lines[gi]).level;
-    sc.groupLine = gi; sc.insertAt = gi + 1;
-    int nested = 0;
-    for (int i = gi + 1; i < (int)lines.size(); ++i) {
-        LineInfo L = ParseLine(lines[i]);
-        if (L.kind == LK_HEADING) break;
-        if (L.kind == LK_GROUP) {
-            if (L.level <= gl) break;
-            if (nested == 0 || L.level < nested) nested = L.level;
-        } else if (L.kind == LK_GROUP_END) {
-            if (L.level <= gl) break;
-            if (nested > 0 && L.level <= nested) nested = 0;
-        } else if (nested == 0) {
-            rsync::LocalItem it;
-            if (SyncTaskItem(i, L, it)) { sc.items.push_back(it); sc.insertAt = i + 1; }
+        if (L.kind == LK_HEADING) inGroup = false;
+        else if (L.kind == LK_GROUP_END) { if (L.level <= 1) inGroup = false; }
+        else if (L.kind == LK_GROUP) {
+            if (L.level <= 1) {
+                current = SyncCleanText(L.text); inGroup = true;
+                if (firstGroupLine < 0) firstGroupLine = i;
+                bucket(current, i + 1);
+            }
+        } else if (L.kind == LK_TODO) {
+            std::wstring t = TrimCopy(L.text);
+            if (t.empty() || t.find(L"{{") != std::wstring::npos) continue;
+            int k = bucket(inGroup ? current : defaultList, i);
+            rsync::LocalItem it; it.line = i; it.text = t; it.done = L.ok; it.due = L.hasDue ? L.due : 0;
+            bs[k].items.push_back(it);
+            bs[k].insertAt = i + 1;
         }
     }
-    return sc;
+    if (!index.count(defaultList)) {
+        // 没有未分组的待办：新条目放在第一个分组之前（没有分组就放到文件末尾）
+        int pos = firstGroupLine >= 0 ? firstGroupLine : (int)lines.size();
+        while (pos > 0 && TrimCopy(lines[pos - 1]).empty()) --pos;
+        bucket(defaultList, pos);
+    }
+    return bs;
 }
 
 static void FillSyncLine(LineInfo& L, const rsync::Values& v)
@@ -4065,31 +4070,25 @@ static void FillSyncLine(LineInfo& L, const rsync::Values& v)
     if (v.due > 0) { L.hasDue = true; L.due = v.due; } else { L.hasDue = false; L.repeat = 0; }
 }
 
-static std::vector<std::wstring> ApplySyncLocalOps(const std::vector<std::wstring>& lines, const SyncScope& sc,
-                                                   const std::vector<rsync::LocalOp>& ops, const std::wstring& group)
+// OP_ADD 的 line 字段是插入位置
+static std::vector<std::wstring> ApplySyncLocalOps(const std::vector<std::wstring>& lines, const std::vector<rsync::LocalOp>& ops)
 {
     std::unordered_map<int, rsync::Values> updates;
+    std::unordered_map<int, std::vector<std::wstring>> adds;
     std::vector<bool> del(lines.size(), false);
-    std::vector<std::wstring> adds;
     for (const auto& op : ops) {
         if (op.kind == rsync::OP_UPDATE) updates[op.line] = op.v;
         else if (op.kind == rsync::OP_DELETE) { if (op.line >= 0 && op.line < (int)lines.size()) del[op.line] = true; }
-        else { LineInfo L; L.kind = LK_TODO; L.lead = L"- "; FillSyncLine(L, op.v); adds.push_back(FormatLine(L)); }
+        else { LineInfo L; L.kind = LK_TODO; L.lead = L"- "; FillSyncLine(L, op.v); adds[op.line].push_back(FormatLine(L)); }
     }
     std::vector<std::wstring> out;
-    for (int i = 0; i < (int)lines.size(); ++i) {
-        if (i == sc.insertAt) out.insert(out.end(), adds.begin(), adds.end());
-        if (del[i]) continue;
+    for (int i = 0; i <= (int)lines.size(); ++i) {
+        auto a = adds.find(i);
+        if (a != adds.end()) out.insert(out.end(), a->second.begin(), a->second.end());
+        if (i == (int)lines.size() || del[i]) continue;
         auto u = updates.find(i);
         if (u != updates.end()) { LineInfo L = ParseLine(lines[i]); FillSyncLine(L, u->second); out.push_back(FormatLine(L)); }
         else out.push_back(lines[i]);
-    }
-    if (sc.groupLine >= 0 && sc.insertAt >= (int)lines.size()) out.insert(out.end(), adds.begin(), adds.end());
-    if (sc.groupLine < 0 && !adds.empty()) {
-        while (!out.empty() && TrimCopy(out.back()).empty()) out.pop_back();
-        if (!out.empty()) out.push_back(L"");
-        out.push_back(L"## " + group);
-        out.insert(out.end(), adds.begin(), adds.end());
     }
     return out;
 }
@@ -4102,7 +4101,7 @@ static long long SyncWithDay(long long dayFrom, long long timeFrom)
 }
 
 // ---------------------------------------------------------------- 一次完整的同步（后台线程）
-struct SyncJob { std::string todoPath, clientId, clientSecret; std::wstring group, list; bool all; };
+struct SyncJob { std::string todoPath, clientId, clientSecret; std::wstring list; };
 
 static std::wstring RunSync(const SyncJob& job, bool& retry)
 {
@@ -4117,33 +4116,46 @@ static std::wstring RunSync(const SyncJob& job, bool& retry)
         original.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     }
     std::vector<std::wstring> lines = SplitLinesW(DecodeAutoToUtf16(original));
-    SyncScope sc = ScanSyncGroup(lines, job.group, job.all);
-
-    rsync::Input in;
-    in.local = sc.items;
-    in.records = LoadSyncRecords();
+    std::vector<SyncBucket> buckets = ScanSyncBuckets(lines, job.list);
+    std::vector<rsync::Record> all = LoadSyncRecords();
 
     GoogleClient gc; gc.clientId = job.clientId; gc.clientSecret = job.clientSecret;
-    std::string listId;
-    try {
-        listId = gc.ListId(job.list);
-        in.remote[rsync::GOOGLE] = gc.Tasks(listId);
-        in.sideOn[rsync::GOOGLE] = true;
-    } catch (const SyncFail& e) { errors.push_back(e.msg); }
-    if (!in.sideOn[rsync::GOOGLE]) return joined();
+    std::unordered_map<std::wstring, std::string> lists;
+    try { lists = gc.Lists(); } catch (const SyncFail& e) { errors.push_back(e.msg); return joined(); }
 
-    rsync::Plan plan = rsync::PlanSync(in, SyncDayKey, SyncWithDay);
+    auto inBuckets = [&](const std::wstring& n) { for (auto& b : buckets) if (b.name == n) return true; return false; };
+    std::vector<rsync::Record> newRecords;
+    for (auto& r : all) if (!inBuckets(r.list)) newRecords.push_back(r);   // 分组已不存在的记录原样保留
+    std::vector<rsync::LocalOp> localOps;
     bool opFailed = false;   // 有远端操作失败时不保存快照，下一轮重新合并
-    try {
-        for (const auto& op : plan.remote[rsync::GOOGLE]) {
-            if (op.kind == rsync::OP_ADD) plan.records[op.record].id[rsync::GOOGLE] = gc.Add(listId, op.v);
-            else if (op.kind == rsync::OP_UPDATE) gc.Update(listId, op.id, op.v);
-            else gc.Delete(listId, op.id);
-        }
-    } catch (const SyncFail& e) { errors.push_back(e.msg); opFailed = true; }
 
-    if (!plan.local.empty()) {
-        std::vector<std::wstring> out = ApplySyncLocalOps(lines, sc, plan.local, job.group);
+    for (const SyncBucket& b : buckets) {
+        rsync::Input in;
+        in.local = b.items;
+        for (auto& r : all) if (r.list == b.name) in.records.push_back(r);
+        std::string listId;
+        try {
+            auto f = lists.find(b.name);
+            if (f != lists.end()) listId = f->second;
+            else if (!b.items.empty()) { listId = gc.CreateList(b.name); lists[b.name] = listId; }
+            if (!listId.empty()) { in.remote[rsync::GOOGLE] = gc.Tasks(listId); in.sideOn[rsync::GOOGLE] = true; }
+        } catch (const SyncFail& e) { errors.push_back(e.msg); }
+        if (!in.sideOn[rsync::GOOGLE]) { newRecords.insert(newRecords.end(), in.records.begin(), in.records.end()); continue; }
+
+        rsync::Plan plan = rsync::PlanSync(in, SyncDayKey, SyncWithDay);
+        try {
+            for (const auto& op : plan.remote[rsync::GOOGLE]) {
+                if (op.kind == rsync::OP_ADD) plan.records[op.record].id[rsync::GOOGLE] = gc.Add(listId, op.v);
+                else if (op.kind == rsync::OP_UPDATE) gc.Update(listId, op.id, op.v);
+                else gc.Delete(listId, op.id);
+            }
+        } catch (const SyncFail& e) { errors.push_back(e.msg); opFailed = true; }
+        for (auto r : plan.records) { r.list = b.name; newRecords.push_back(r); }
+        for (auto op : plan.local) { if (op.kind == rsync::OP_ADD) op.line = b.insertAt; localOps.push_back(op); }
+    }
+
+    if (!localOps.empty()) {
+        std::vector<std::wstring> out = ApplySyncLocalOps(lines, localOps);
         std::lock_guard<std::mutex> lk(g_syncFileMutex);
         std::ifstream f(job.todoPath, std::ios::binary);
         std::string now((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -4152,12 +4164,12 @@ static std::wstring RunSync(const SyncJob& job, bool& retry)
         std::ofstream o(job.todoPath, std::ios::binary | std::ios::trunc);
         if (!o.is_open()) { retry = true; return joined(); }
         for (size_t i = 0; i < out.size(); ++i) {
-            std::string b = WideToUtf8(out[i]);
-            o.write(b.data(), (std::streamsize)b.size());
+            std::string bb = WideToUtf8(out[i]);
+            o.write(bb.data(), (std::streamsize)bb.size());
             if (i + 1 < out.size()) o.write("\n", 1);
         }
     }
-    if (!opFailed) SaveSyncRecords(plan.records);
+    if (!opFailed) SaveSyncRecords(newRecords);
     return joined();
 }
 
@@ -4166,7 +4178,7 @@ static void SyncNow(HWND hwnd)
     if (!SyncEnabled()) return;
     if (g_syncRunning) { g_syncPending = true; return; }
     g_syncRunning = true;
-    SyncJob job{ TODO_PATH, g_googleClientId, g_googleClientSecret, g_syncGroup, g_syncList, g_syncAllTasks };
+    SyncJob job{ TODO_PATH, g_googleClientId, g_googleClientSecret, g_syncList };
     std::thread([hwnd, job]() {
         bool retry = false;
         std::wstring err = RunSync(job, retry);
@@ -4266,14 +4278,14 @@ static LRESULT CALLBACK SyncDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         int y = 16;
         mk(0, L"STATIC", L"提醒事项同步设置", 0, P, y, W - 2 * P, 24, 0, s->fontBold);
         y += 28;
-        mk(0, L"STATIC", L"TODO 中的待办（或只取「## 分组名」下的，见菜单）会与 Google Tasks 中同名列表双向同步（勾选、截止日期、增删改），手机上新建的放进该分组。需要你自己的 Google OAuth 客户端（桌面应用类型），步骤见 README。苹果提醒事项请在 macOS 版中开启。",
+        mk(0, L"STATIC", L"TODO 中每个一级分组（## 名称）对应 Google Tasks 中的同名列表，不在分组里的待办对应下面的默认列表；勾选、截止日期、增删改双向同步。需要你自己的 Google OAuth 客户端（桌面应用类型），步骤见 README。苹果提醒事项请在 macOS 版中开启。",
            SS_NOPREFIX, P, y, W - 2 * P, 58, 0, s->fontSmall);
         y += 64;
-        static const wchar_t* labels[5] = { L"TODO 中的分组名", L"Google Tasks 列表名", L"自动同步间隔（分钟）", L"Google OAuth 客户端 ID", L"Google OAuth 客户端密钥" };
-        for (int i = 0; i < 5; ++i) {
+        static const wchar_t* labels[4] = { L"未分组待办对应的列表名", L"自动同步间隔（分钟）", L"Google OAuth 客户端 ID", L"Google OAuth 客户端密钥" };
+        for (int i = 0; i < 4; ++i) {
             mk(0, L"STATIC", labels[i], 0, P, y, W - 2 * P, 20, 0, s->font);
             y += 22;
-            s->edits[i] = mk(WS_EX_CLIENTEDGE, L"EDIT", s->vals[i].c_str(), WS_TABSTOP | ES_AUTOHSCROLL | (i == 4 ? ES_PASSWORD : 0),
+            s->edits[i] = mk(WS_EX_CLIENTEDGE, L"EDIT", s->vals[i].c_str(), WS_TABSTOP | ES_AUTOHSCROLL | (i == 3 ? ES_PASSWORD : 0),
                              P, y, W - 2 * P, 28, IDC_SYNC_EDIT_FIRST + i, s->font);
             y += 38;
         }
@@ -4290,7 +4302,7 @@ static LRESULT CALLBACK SyncDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     case WM_COMMAND: {
         int id = LOWORD(wParam);
         if (id == IDC_SYNC_SAVE || id == IDOK || id == IDC_SYNC_SAVE_LOGIN) {
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 wchar_t buf[1024] = { 0 };
                 GetWindowTextW(s->edits[i], buf, 1024);
                 s->vals[i] = TrimCopy(buf);
@@ -4329,13 +4341,12 @@ static int ShowSyncSettings(HWND owner)
     st.font = CreateFontW(-(int)(14 * st.k), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
     st.fontBold = CreateFontW(-(int)(17 * st.k), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
     st.fontSmall = CreateFontW(-(int)(12.5 * st.k), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    st.vals[0] = g_syncGroup;
-    st.vals[1] = g_syncList;
-    st.vals[2] = std::to_wstring(g_syncEvery);
-    st.vals[3] = SyncU2W(g_googleClientId);
-    st.vals[4] = SyncU2W(g_googleClientSecret);
+    st.vals[0] = g_syncList;
+    st.vals[1] = std::to_wstring(g_syncEvery);
+    st.vals[2] = SyncU2W(g_googleClientId);
+    st.vals[3] = SyncU2W(g_googleClientSecret);
 
-    int clientH = 16 + 28 + 64 + 5 * 60 + 6 + 32 + 20;
+    int clientH = 16 + 28 + 64 + 4 * 60 + 6 + 32 + 20;
     RECT rc = { 0, 0, (LONG)(440 * st.k), (LONG)(clientH * st.k) };
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     DWORD ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
@@ -4358,12 +4369,11 @@ static int ShowSyncSettings(HWND owner)
     }
     DeleteObject(st.font); DeleteObject(st.fontBold); DeleteObject(st.fontSmall);
     if (st.result) {
-        if (!st.vals[0].empty()) g_syncGroup = st.vals[0];
-        if (!st.vals[1].empty()) g_syncList = st.vals[1];
-        int every = _wtoi(st.vals[2].c_str());
+        if (!st.vals[0].empty()) g_syncList = st.vals[0];
+        int every = _wtoi(st.vals[1].c_str());
         if (every > 0) g_syncEvery = (std::min)(1440, every);
-        g_googleClientId = SyncW2U(st.vals[3]);
-        g_googleClientSecret = SyncW2U(st.vals[4]);
+        g_googleClientId = SyncW2U(st.vals[2]);
+        g_googleClientSecret = SyncW2U(st.vals[3]);
     }
     return st.result;
 }
@@ -4394,7 +4404,6 @@ static bool HandleSyncCommand(HWND hwnd, int id)
         if (GoogleSignedIn()) SyncNow(hwnd); else StartGoogleSignIn(hwnd);
         return true;
     case ID_SYNC_LOGIN: StartGoogleSignIn(hwnd); return true;
-    case ID_SYNC_ALL: g_syncAllTasks = !g_syncAllTasks; confWrite(); SyncNow(hwnd); return true;
     case ID_SYNC_LOGOUT: GoogleSignOut(); g_syncGoogle = false; confWrite(); return true;
     case ID_SYNC_SETTINGS: {
         int r = ShowSyncSettings(hwnd);
@@ -4417,8 +4426,6 @@ static void AppendSyncMenu(HMENU hMenu)
     AppendMenuW(m, MF_STRING | ((g_syncGoogle && GoogleSignedIn()) ? MF_CHECKED : 0), ID_SYNC_GOOGLE, L"同步 Google Tasks");
     if (GoogleSignedIn()) AppendMenuW(m, MF_STRING, ID_SYNC_LOGOUT, L"退出 Google 登录");
     else AppendMenuW(m, MF_STRING | (g_googleLoginRunning ? MF_GRAYED : 0), ID_SYNC_LOGIN, L"登录 Google…");
-    std::wstring allLabel = L"同步全部待办（取消则只同步「" + g_syncGroup + L"」分组）";
-    AppendMenuW(m, MF_STRING | (g_syncAllTasks ? MF_CHECKED : 0), ID_SYNC_ALL, allLabel.c_str());
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"苹果提醒事项：请在 macOS 版中同步");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_SYNC_SETTINGS, L"同步设置…");
@@ -5130,12 +5137,9 @@ void readFromFile(int& x, int& y) {
         else if (line.find("SyncGoogle:") == 0) {
             g_syncGoogle = (std::atoi(line.substr(line.find(":") + 1).c_str()) != 0);
         }
-        else if (line.find("SyncGroup:") == 0 || line.find("SyncList:") == 0) {
+        else if (line.find("SyncList:") == 0) {
             std::wstring v = TrimCopy(DecodeAutoToUtf16(line.substr(line.find(":") + 1)));
-            if (!v.empty()) (line[4] == 'G' ? g_syncGroup : g_syncList) = v;
-        }
-        else if (line.find("SyncAllTasks:") == 0) {
-            g_syncAllTasks = (std::atoi(line.substr(line.find(":") + 1).c_str()) != 0);
+            if (!v.empty()) g_syncList = v;
         }
         else if (line.find("SyncEvery:") == 0) {
             int v = std::atoi(line.substr(line.find(":") + 1).c_str());

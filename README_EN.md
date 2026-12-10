@@ -171,11 +171,12 @@ Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) ar
 
 ## Sync with Apple Reminders / Google Tasks
 
-All to-dos in the TODO file can be synced both ways with a list named `DesktopTip` in **Apple Reminders** and **Google Tasks** (Google Assistant / Calendar reminders now live in Google Tasks):
+All to-dos in the TODO file can be synced both ways with **Apple Reminders** and **Google Tasks** (Google Assistant / Calendar reminders now live in Google Tasks). Each top-level group maps to a list of the same name (`## Work` ↔ "Work"); to-dos outside any group map to the `DesktopTip` list:
 
 - Create, rename, complete, set a deadline or delete on any side and the others follow;
 - Right-click a task → "删除任务" (or delete the line in the editor) and it is deleted in Reminders and Google Tasks too, and vice versa;
-- Reminders created on the phone go into the `## 提醒事项` group (appended to the file if missing); group and list names can be changed in "提醒事项同步 → 同步设置…"; untick "同步全部待办" to sync only that group;
+- A reminder added to a list on the phone appears at the end of the matching group; missing lists are created on the first sync; lists created on the phone with no matching group are not imported;
+- To-dos in sub-groups (`###`) belong to their top-level group; renaming a group means a new list (the old one stays on the phone, no longer synced); the default list name can be changed in "提醒事项同步 → 同步设置…";
 - Standalone countdowns (`!` lines), `{{…}}` placeholder lines and `/30m` repeat intervals are not synced; Google Tasks stores dates only, so the time of day stays in the TODO file;
 - On the first sync, items with the same title are merged rather than duplicated; if several sides changed the same item, the TODO file wins, then Apple, then Google;
 - Syncs every few minutes (default 5, configurable), after the TODO file changes, after the Reminders app changes, or on "立即同步".
@@ -227,8 +228,7 @@ The config file is `key: value` per line, written automatically; manual edits ta
 | `CountdownRepeat` | Default for "repeat" in the new-countdown dialog | `0` |
 | `SyncApple` | Sync with Apple Reminders (macOS only) | `0` |
 | `SyncGoogle` | Sync with Google Tasks | `0` |
-| `SyncAllTasks` | `1` sync all to-dos, `0` only the `SyncGroup` group | `1` |
-| `SyncGroup` / `SyncList` | Group for reminders created on the phone / list name in Reminders and Google Tasks | `提醒事项` / `DesktopTip` |
+| `SyncList` | List for to-dos outside any group (each `##` group maps to a same-named list) | `DesktopTip` |
 | `SyncEvery` | Auto-sync interval (minutes) | `5` |
 | `GoogleClientId` / `GoogleClientSecret` | Your own Google OAuth desktop client | empty |
 

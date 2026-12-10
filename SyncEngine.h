@@ -19,7 +19,7 @@ struct Values { std::wstring title; bool done = false; long long due = 0; };   /
 
 struct LocalItem { int line = -1; std::wstring text; bool done = false; long long due = 0; };
 struct RemoteItem { std::wstring id; std::wstring title; bool done = false; long long due = 0; };
-struct Record { std::wstring text; bool done = false; long long due = 0; std::wstring id[SIDES]; };
+struct Record { std::wstring text; bool done = false; long long due = 0; std::wstring id[SIDES]; std::wstring list; };   // list：调用方使用，引擎不看
 
 enum OpKind { OP_ADD = 0, OP_UPDATE = 1, OP_DELETE = 2 };
 struct LocalOp { OpKind kind; int line; Values v; };
