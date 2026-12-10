@@ -737,6 +737,8 @@ struct Row {
     var seg = 0                  // 所在段（分组）
     var depth = 0                // 嵌套深度（缩进）
     var fade = 1.0               // 隐藏项淡显
+    var orphan = false           // 不在任何可见分组标题下（无分组，或分组隐藏但本条 _SHOW）→ 归入「其他」
+    var synthetic = false        // 程序生成的「其他」标题（不对应文件中的行，不可点击）
     var hasDue = false
     var due = 0
     // 分组
@@ -870,6 +872,7 @@ final class CardView: NSView {
             }
             r.seg = seg; r.depth = stack.count
             r.fade = (pinned && blocked ? 1 : a.fade) * (L.hide ? 0.42 : 1)
+            r.orphan = isItem && (stack.isEmpty || (pinned && a.hidden && !cfg.showHidden))
             switch L.kind {
             case .blank: r.type = .spacer
             case .heading: r.type = .heading; r.text = processPlaceholders(L.text); r.depth = 0
@@ -884,6 +887,17 @@ final class CardView: NSView {
                 r.key = itemKey(L); r.done = L.ok; r.hasDue = L.hasDue; r.due = L.due
             }
             rs.append(r)
+        }
+        // 无分组的条目 + 分组隐藏但自身 _SHOW 的条目：合并到末尾的「其他」标题下，
+        // 与显示标题的分组区分开（仅在至少有一个可见分组标题时；只影响显示，不改文件）
+        if rs.contains(where: { $0.type == .group }) && rs.contains(where: { $0.orphan }) {
+            let orphans = rs.filter { $0.orphan }
+            rs.removeAll { $0.orphan }
+            seg += 1
+            var h = Row(type: .group)
+            h.text = "其他"; h.synthetic = true; h.seg = seg
+            rs.append(h)
+            for var o in orphans { o.depth = 0; o.seg = seg; rs.append(o) }
         }
         // 开启「已完成项沉底」时：已完成排在后面（只在同一段内）
         if cfg.sinkCompleted {
@@ -1180,7 +1194,9 @@ final class CardView: NSView {
             if r.type == .group {
                 let cs = checkD * 0.30, ccx = box.midX, gcy = ry + r.h / 2
                 let chev = NSBezierPath()
-                if r.folded {
+                if r.synthetic {   // 「其他」：短横线代替箭头，表示不可折叠
+                    chev.move(to: NSPoint(x: ccx - cs * 0.8, y: gcy)); chev.line(to: NSPoint(x: ccx + cs * 0.8, y: gcy))
+                } else if r.folded {
                     chev.move(to: NSPoint(x: ccx - cs * 0.45, y: gcy - cs)); chev.line(to: NSPoint(x: ccx + cs * 0.55, y: gcy)); chev.line(to: NSPoint(x: ccx - cs * 0.45, y: gcy + cs))
                 } else {
                     chev.move(to: NSPoint(x: ccx - cs, y: gcy - cs * 0.45)); chev.line(to: NSPoint(x: ccx, y: gcy + cs * 0.55)); chev.line(to: NSPoint(x: ccx + cs, y: gcy - cs * 0.45))
@@ -1193,6 +1209,7 @@ final class CardView: NSView {
                     let sc = (r.nearestDue > 0 && r.nearestDue <= nowE) ? coral : metaC
                     drawText(r.summary, fMeta, rightX - ss.width, ry + (r.h - ss.height) / 2, sc.faded(fd * 0.9))
                 }
+                if r.synthetic { continue }
                 groupRects.append(HitRect(rect: rowRect, source: r.source, key: r.key, done: false))
                 rowRects.append(HitRect(rect: rowRect, source: r.source, key: r.key, done: false))
                 continue
