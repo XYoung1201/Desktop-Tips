@@ -2033,30 +2033,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 for mins in [5, 10, 15, 25, 30, 45, 60, 90] {
                     add(quick, mins % 60 == 0 ? "\(mins / 60) 小时后" : "\(mins) 分钟后", #selector(itemQuick(_:)), mins * 60)
                 }
+                // ① 时间：截止时间 / 倒计时
                 if isCd {
                     add(m, "修改倒计时…", #selector(itemSetDue))
                     submenu(m, "快速设定", quick)
-                    add(m, "删除倒计时", #selector(itemDelete))
                 } else {
                     add(m, L.hasDue ? "修改截止时间…" : "设置截止时间…", #selector(itemSetDue))
                     submenu(m, "快速倒计时", quick)
                     if L.hasDue { add(m, "清除截止时间", #selector(itemClearDue)) }
-                    m.addItem(.separator())
+                    // ② 正计时：未开始时一项，开始后收进子菜单
                     if let t = timer(for: row.key) {
-                        add(m, t.running ? "暂停正计时" : "继续正计时", #selector(taskPause))
-                        add(m, "重新开始正计时", #selector(taskRestart))
-                        add(m, "移除正计时", #selector(taskRemove))
+                        let sw = NSMenu()
+                        add(sw, t.running ? "暂停" : "继续", #selector(taskPause))
+                        add(sw, "重新开始", #selector(taskRestart))
+                        add(sw, "移除", #selector(taskRemove))
+                        submenu(m, t.running ? "正计时（计时中）" : "正计时（已暂停）", sw)
                     } else {
                         add(m, "开始正计时", #selector(taskStopwatch))
                     }
                 }
+                // ③ 可见性
                 m.addItem(.separator())
-                add(m, "分组折叠 / 隐藏时仍显示", #selector(itemShow), checked: L.show)
                 add(m, L.hide ? "取消隐藏" : "隐藏", #selector(itemHide))
-                if !isCd { add(m, "删除任务", #selector(itemDelete)) }
+                add(m, "分组折叠 / 隐藏时仍显示", #selector(itemShow), checked: L.show)
+                // ④ 删除放最后，和其它操作隔开
+                m.addItem(.separator())
+                add(m, isCd ? "删除倒计时" : "删除任务", #selector(itemDelete))
             }
             m.addItem(.separator())
         }
+        // ── 常用：新建 / 提醒控制
         add(m, "新建倒计时…", #selector(newCountdown))
         if ui.alertActive { add(m, "停止提醒", #selector(stopAlertAction)) }
         if remindersPaused {
@@ -2068,8 +2074,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             }
             submenu(m, "暂停提醒", pause)
         }
-        add(m, "显示隐藏的条目", #selector(toggleShowHidden), checked: cfg.showHidden)
-        add(m, "已完成项沉底", #selector(toggleSink), checked: cfg.sinkCompleted)
+        // ── TODO 文件
+        m.addItem(.separator())
+        add(m, "编辑 TODO", #selector(editTodoAction))
+        let file = NSMenu()
+        add(file, "刷新", #selector(refreshAction))
+        add(file, "用默认应用打开", #selector(openExternally))
+        add(file, "在访达中显示", #selector(reveal))
+        file.addItem(.separator())
+        add(file, "更换 TODO 文件…", #selector(changeFile))
+        submenu(m, "TODO 文件", file)
+        // ── 设置类：显示 / 外观 / 同步
         m.addItem(.separator())
         let mode = NSMenu()
         add(mode, "智能浮现（推荐）", #selector(setMode(_:)), 2, checked: cfg.displayMode == 2)
@@ -2092,7 +2107,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             }
             submenu(mode, "悬停多久后隐藏", delay)
         }
-        submenu(m, "显示模式", mode)
+        mode.addItem(.separator())
+        add(mode, "显示隐藏的条目", #selector(toggleShowHidden), checked: cfg.showHidden)
+        add(mode, "已完成项沉底", #selector(toggleSink), checked: cfg.sinkCompleted)
+        submenu(m, "显示", mode)
         add(m, "外观设置…", #selector(showSettings))
         let rs = ReminderSync.shared
         let sync = NSMenu()
@@ -2106,12 +2124,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         sync.addItem(.separator())
         add(sync, "同步设置…", #selector(showSyncSettings))
         submenu(m, "提醒事项同步", sync)
-        m.addItem(.separator())
-        add(m, "编辑 TODO", #selector(editTodoAction))
-        add(m, "用默认应用打开", #selector(openExternally))
-        add(m, "刷新", #selector(refreshAction))
-        add(m, "更换 TODO 文件…", #selector(changeFile))
-        add(m, "在访达中显示", #selector(reveal))
         m.addItem(.separator())
         add(m, "退出", #selector(quit))
         return m
