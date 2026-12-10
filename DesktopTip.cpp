@@ -2486,32 +2486,38 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
                     else swprintf(buf, 48, L"%d 分钟后", kTaskPresetMinutes[i]);
                     AppendMenuW(hQuick, MF_STRING, ID_TASK_CD_FIRST + i, buf);
                 }
+                // ① 时间：截止时间 / 倒计时
                 if (isCd) {
                     AppendMenuW(hMenu, MF_STRING, ID_TASK_DUE_SET, L"修改倒计时…");
                     AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hQuick, L"快速设定");
-                    AppendMenuW(hMenu, MF_STRING, ID_CD_DELETE, L"删除倒计时");
                 } else {
                     AppendMenuW(hMenu, MF_STRING, ID_TASK_DUE_SET, L.hasDue ? L"修改截止时间…" : L"设置截止时间…");
                     AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hQuick, L"快速倒计时");
                     if (L.hasDue) AppendMenuW(hMenu, MF_STRING, ID_TASK_DUE_CLEAR, L"清除截止时间");
-                    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+                    // ② 正计时：未开始时一项，开始后收进子菜单
                     if (TaskTimer* t = FindTaskTimer(row.key)) {
-                        AppendMenuW(hMenu, MF_STRING, ID_TASK_PAUSE, t->start > 0 ? L"暂停正计时" : L"继续正计时");
-                        AppendMenuW(hMenu, MF_STRING, ID_TASK_RESTART, L"重新开始正计时");
-                        AppendMenuW(hMenu, MF_STRING, ID_TASK_REMOVE, L"移除正计时");
+                        HMENU hSw = CreatePopupMenu();
+                        AppendMenuW(hSw, MF_STRING, ID_TASK_PAUSE, t->start > 0 ? L"暂停" : L"继续");
+                        AppendMenuW(hSw, MF_STRING, ID_TASK_RESTART, L"重新开始");
+                        AppendMenuW(hSw, MF_STRING, ID_TASK_REMOVE, L"移除");
+                        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSw, t->start > 0 ? L"正计时（计时中）" : L"正计时（已暂停）");
                     } else {
                         AppendMenuW(hMenu, MF_STRING, ID_TASK_STOPWATCH, L"开始正计时");
                     }
                 }
+                // ③ 可见性
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-                AppendMenuW(hMenu, MF_STRING | (L.show ? MF_CHECKED : MF_UNCHECKED), ID_ITEM_SHOW, L"分组折叠 / 隐藏时仍显示");
                 AppendMenuW(hMenu, MF_STRING, ID_ITEM_HIDE, L.hide ? L"取消隐藏" : L"隐藏");
-                if (!isCd) AppendMenuW(hMenu, MF_STRING, ID_TASK_DELETE, L"删除任务");
+                AppendMenuW(hMenu, MF_STRING | (L.show ? MF_CHECKED : MF_UNCHECKED), ID_ITEM_SHOW, L"分组折叠 / 隐藏时仍显示");
+                // ④ 删除放最后，和其它操作隔开
+                AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(hMenu, MF_STRING, isCd ? ID_CD_DELETE : ID_TASK_DELETE, isCd ? L"删除倒计时" : L"删除任务");
             }
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             break;
         }
     }
+    // ── 常用：新建 / 提醒控制
     AppendMenuW(hMenu, MF_STRING, ID_NEW_COUNTDOWN, L"新建倒计时…");
     if (g_alertActive) AppendMenuW(hMenu, MF_STRING, ID_REMINDER_CANCEL, L"停止提醒");
     if (RemindersPaused()) {
@@ -2523,8 +2529,19 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
         for (int i = 0; i < 5; ++i) AppendMenuW(hPause, MF_STRING, ID_PAUSE_FIRST + i, kPauseLabels[i]);
         AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hPause, L"暂停提醒");
     }
-    AppendMenuW(hMenu, MF_STRING | (g_showHidden ? MF_CHECKED : MF_UNCHECKED), ID_SHOW_HIDDEN, L"显示隐藏的条目");
-    AppendMenuW(hMenu, MF_STRING | (g_sinkCompleted ? MF_CHECKED : MF_UNCHECKED), ID_SINK_DONE, L"已完成项沉底");
+
+    // ── TODO 文件
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_EDIT, L"编辑 TODO");
+    {
+        HMENU hFile = CreatePopupMenu();
+        AppendMenuW(hFile, MF_STRING, ID_TRAY_REFRESH, L"刷新");
+        AppendMenuW(hFile, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(hFile, MF_STRING, ID_TODO_CHANGE, L"更换 TODO 文件…");
+        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hFile, L"TODO 文件");
+    }
+
+    // ── 设置类：显示 / 外观 / 同步
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     HMENU hModeMenu = CreatePopupMenu();
     AppendMenuW(hModeMenu, MF_STRING | (g_displayMode == 2 ? MF_CHECKED : MF_UNCHECKED), ID_MODE_SMART, L"智能浮现（推荐）");
@@ -2560,15 +2577,18 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
         }
         AppendMenuW(hModeMenu, MF_POPUP | (on ? 0 : MF_GRAYED), (UINT_PTR)hDelayMenu, L"悬停多久后隐藏");
     }
-    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hModeMenu, L"显示模式");
-    AppendMenuW(hMenu, MF_STRING, ID_SETTINGS, L"外观设置…");
-    std::wstring fontLabel = L"字体：" + (g_fontFamily.empty() ? std::wstring(L"默认") : g_fontFamily) + L"…";
-    AppendMenuW(hMenu, MF_STRING, ID_FONT_SELECT, fontLabel.c_str());
+    AppendMenuW(hModeMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hModeMenu, MF_STRING | (g_showHidden ? MF_CHECKED : MF_UNCHECKED), ID_SHOW_HIDDEN, L"显示隐藏的条目");
+    AppendMenuW(hModeMenu, MF_STRING | (g_sinkCompleted ? MF_CHECKED : MF_UNCHECKED), ID_SINK_DONE, L"已完成项沉底");
+    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hModeMenu, L"显示");
+    {
+        HMENU hLook = CreatePopupMenu();
+        AppendMenuW(hLook, MF_STRING, ID_SETTINGS, L"外观设置…");
+        std::wstring fontLabel = L"字体：" + (g_fontFamily.empty() ? std::wstring(L"默认") : g_fontFamily) + L"…";
+        AppendMenuW(hLook, MF_STRING, ID_FONT_SELECT, fontLabel.c_str());
+        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hLook, L"外观");
+    }
     AppendSyncMenu(hMenu);
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hMenu, MF_STRING, ID_TRAY_EDIT,    L"编辑 TODO");
-    AppendMenuW(hMenu, MF_STRING, ID_TRAY_REFRESH, L"刷新");
-    AppendMenuW(hMenu, MF_STRING, ID_TODO_CHANGE,  L"更换 TODO 文件…");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT,    L"退出");
 
