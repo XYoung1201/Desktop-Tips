@@ -158,6 +158,8 @@ Countdowns from older versions are converted to deadlines on startup; the old al
 
 Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) are in the display-mode submenu. Expiry alerts bring the card to the front in every mode.
 
+**Pause reminders**: the right-click menu's “暂停提醒” pauses for 30 min / 1 h / 2 h / until end of today / until resumed. While paused there are no glances, no lead-time surfacing and no expiry alerts or shaking; repeating deadlines and countdowns still roll forward (the occurrences during the pause are skipped), and one-off deadlines that passed alert once after resuming. The card shows “提醒已暂停 · 至 …” at the bottom; it resumes automatically, or pick “恢复提醒” any time. The pause survives restarts.
+
 ## Interface and controls
 
 | Action | Effect |
@@ -219,6 +221,7 @@ The config file is `key: value` per line, written automatically; manual edits ta
 | `DisplayMode` | `0` desktop, `1` always on top, `2` smart surfacing | `2` for new installs; existing configs keep theirs |
 | `SurfaceLead` | Smart surfacing: minutes before a deadline to surface | `10` |
 | `SurfaceEvery` | Smart surfacing: glance interval in minutes, `0` off | `45` |
+| `PauseUntil` | Pause reminders: `0` not paused, `-1` until resumed, otherwise the Unix time it ends | `0` |
 | `HoverHide` | Hide on hover when always on top | `1` |
 | `HoverHideDelay` | How long the mouse must hover before hiding (ms), `0` = immediately | `1000` |
 | `ShowHidden` | Show `_HIDE` items faded | `0` |

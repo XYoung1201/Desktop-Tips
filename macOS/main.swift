@@ -33,6 +33,7 @@ struct Config {
     var dueShowAbsolute = false  // 截止时间胶囊显示截止时刻（true）还是剩余时长（false）
     var dueInputMode = 1         // 倒计时对话框默认页：0 = 截止时间，1 = 剩余时长
     var sinkCompleted = false    // 勾选完成后是否把已完成项沉到段末（默认原位不动）
+    var pauseUntil = 0           // 暂停提醒：0 = 未暂停，-1 = 直到手动恢复，其余 = 暂停到该时刻（epoch 秒）
     // 提醒事项同步（见 Sync.swift）
     var syncApple = false        // 与苹果「提醒事项」同步
     var syncGoogle = false       // 与 Google Tasks 同步
@@ -77,6 +78,7 @@ struct Config {
             case "DueDisplay": c.dueShowAbsolute = n != 0
             case "DueInputMode": c.dueInputMode = n == 0 ? 0 : 1
             case "SinkCompleted": c.sinkCompleted = n != 0
+            case "PauseUntil": c.pauseUntil = n < -1 ? 0 : n
             case "SyncApple": c.syncApple = n != 0
             case "SyncGoogle": c.syncGoogle = n != 0
             case "SyncList": if !val.isEmpty { c.syncList = val }
@@ -101,6 +103,7 @@ struct Config {
         out += "HoverHide: \(hoverHide ? 1 : 0)\nShowHidden: \(showHidden ? 1 : 0)\nSinkCompleted: \(sinkCompleted ? 1 : 0)\n"
         out += "DueDisplay: \(dueShowAbsolute ? 1 : 0)\nDueInputMode: \(dueInputMode)\n"
         out += "SurfaceLead: \(surfaceLead)\nSurfaceEvery: \(surfaceEvery)\nHoverHideDelay: \(hoverHideDelay)\n"
+        out += "PauseUntil: \(pauseUntil)\n"
         out += "SyncApple: \(syncApple ? 1 : 0)\nSyncGoogle: \(syncGoogle ? 1 : 0)\nSyncList: \(syncList)\n"
         out += "SyncEvery: \(syncEvery)\nGoogleClientId: \(googleClientId)\nGoogleClientSecret: \(googleClientSecret)\n"
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
@@ -109,6 +112,12 @@ struct Config {
 }
 
 var cfg = Config.load()
+
+// 暂停提醒期间：不做定时轻浮现 / 临近截止浮现，到点也不弹提醒、不抖动；
+// 重复的截止时间 / 倒计时照常顺延（跳过暂停期间的那几次），不重复的截止时间恢复后再补一次提醒。
+// 定时暂停到期由 checkDeadlines 清掉 pauseUntil 并保存。
+var remindersPaused: Bool { cfg.pauseUntil == -1 || (cfg.pauseUntil > 0 && nowEpoch() < cfg.pauseUntil) }
+var pauseLabel: String { cfg.pauseUntil == -1 ? "提醒已暂停" : "提醒已暂停 · 至 " + formatDueShort(cfg.pauseUntil) }
 
 // MARK: - TODO file
 
@@ -909,6 +918,12 @@ final class CardView: NSView {
                 }.map { $0.element }
                 for (n, ix) in slots.enumerated() { rs[ix] = sorted[n] }
             }
+        }
+        if ok && remindersPaused {   // 暂停提醒时在卡片底部用灰字标出
+            var r = Row(type: .meta)
+            r.text = pauseLabel
+            r.seg = 1 << 20
+            rs.append(r)
         }
         return rs
     }
@@ -1901,6 +1916,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         let now = nowEpoch()
         if lastGlance == 0 { lastGlance = now }   // 启动后先等一个完整间隔
+        if remindersPaused {                       // 暂停提醒：不浮现
+            lastGlance = now
+            if peekActive && !menuTracking { peekActive = false; peekGlance = false; applyMode() }
+            return
+        }
         let busy = userIsBusy
         let upcoming = nextOpenDue > 0 && nextOpenDue - now <= cfg.surfaceLead * 60
         var glance = false
@@ -2039,6 +2059,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         add(m, "新建倒计时…", #selector(newCountdown))
         if ui.alertActive { add(m, "停止提醒", #selector(stopAlertAction)) }
+        if remindersPaused {
+            add(m, cfg.pauseUntil == -1 ? "恢复提醒（已暂停）" : "恢复提醒（暂停至 \(formatDueShort(cfg.pauseUntil))）", #selector(resumeReminders))
+        } else {
+            let pause = NSMenu()
+            for (t, v) in [("30 分钟", 30), ("1 小时", 60), ("2 小时", 120), ("到今天结束", -2), ("直到手动恢复", -1)] {
+                add(pause, t, #selector(pauseReminders(_:)), v)
+            }
+            submenu(m, "暂停提醒", pause)
+        }
         add(m, "显示隐藏的条目", #selector(toggleShowHidden), checked: cfg.showHidden)
         add(m, "已完成项沉底", #selector(toggleSink), checked: cfg.sinkCompleted)
         m.addItem(.separator())
@@ -2141,6 +2170,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         updatePeek()
     }
     @objc func setSurfaceLead(_ s: NSMenuItem) { cfg.surfaceLead = s.tag; saveConfig(); updatePeek(); refresh(force: true) }
+    /// 暂停提醒：tag = 分钟数；-2 = 到今天结束，-1 = 直到手动恢复
+    @objc func pauseReminders(_ s: NSMenuItem) {
+        let now = nowEpoch()
+        switch s.tag {
+        case -1: cfg.pauseUntil = -1
+        case -2:
+            let cal = Calendar.current
+            let start = cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(now)))
+            cfg.pauseUntil = Int((cal.date(byAdding: .day, value: 1, to: start) ?? Date()).timeIntervalSince1970)
+        default: cfg.pauseUntil = now + s.tag * 60
+        }
+        saveConfig()
+        if ui.alertActive { stopAlert() }   // 正在提醒的也一并停下
+        if peekActive { peekActive = false; peekGlance = false; applyMode() }
+        refresh(force: true)
+    }
+    @objc func resumeReminders() {
+        cfg.pauseUntil = 0; lastGlance = nowEpoch()
+        saveConfig()
+        refresh(force: true)
+        checkDeadlines()   // 暂停期间到点的不重复提醒，现在补上
+    }
     @objc func setSurfaceEvery(_ s: NSMenuItem) { cfg.surfaceEvery = s.tag; lastGlance = nowEpoch(); saveConfig() }
     @objc func toggleHoverHide() { cfg.hoverHide.toggle(); updateHoverHide(); saveConfig() }
     @objc func setHoverDelay(_ s: NSMenuItem) { cfg.hoverHideDelay = s.tag; hoverStart = nil; saveConfig() }
@@ -2270,6 +2321,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             return dueMeta.count - 1
         }
         var nextDue = 0, openItems = false
+        if cfg.pauseUntil > 0 && now >= cfg.pauseUntil {   // 定时暂停到期：自动恢复
+            cfg.pauseUntil = 0; lastGlance = now; saveConfig(); refresh(force: true)
+        }
+        let paused = remindersPaused
         for i in lines.indices {
             var L = parseLine(lines[i])
             if (L.kind == .todo || L.kind == .countdown) && !L.ok && !L.hide { openItems = true }
@@ -2278,6 +2333,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             let mi = meta(key, L.due)
             if !L.ok && L.due > now && (nextDue == 0 || L.due < nextDue) { nextDue = L.due }
             if L.ok || dueMeta[mi].fired || now < L.due { continue }
+            if paused && L.repeatSec <= 0 { continue }   // 暂停中：不重复的到点提醒留到恢复后再弹
             dueMeta[mi].fired = true; metaChanged = true
             let name = processPlaceholders(trimmed(L.text))
             var f: (key: String, title: String, detail: String)
@@ -2292,6 +2348,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 dueMeta[mj].setAt = nd - L.repeatSec; dueMeta[mj].fired = false
                 f.detail += " · 下次 " + formatDueShort(nd)
             }
+            if paused { continue }                       // 暂停中：重复项静默顺延，不提醒
             fires.append(f)
         }
         let before = dueMeta.count
