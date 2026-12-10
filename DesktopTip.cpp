@@ -31,6 +31,19 @@
 #include <initializer_list>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <memory>
+#include <winsock2.h>
+#include <winhttp.h>
+#include <bcrypt.h>
+#include <wincrypt.h>
+#include "SyncEngine.h"
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -68,6 +81,13 @@ using namespace std::chrono;
 #define ID_NEW_COUNTDOWN 30
 #define ID_SHOW_HIDDEN 31
 #define ID_SINK_DONE 32
+// 提醒事项同步（301..305）
+#define ID_SYNC_NOW 301
+#define ID_SYNC_GOOGLE 302
+#define ID_SYNC_LOGIN 303
+#define ID_SYNC_LOGOUT 304
+#define ID_SYNC_SETTINGS 305
+#define ID_TASK_DELETE 120        // 删除任务（会同步删除提醒事项 / Google Tasks 中的对应条目）
 
 #define ID_TASK_CD_FIRST 101      // 101..108 = 快速倒计时（换算成截止时间）
 #define ID_TASK_DUE_SET 110       // 设置截止时间 / 剩余时长…
@@ -80,14 +100,18 @@ using namespace std::chrono;
 #define ID_GROUP_FOLD 117         // 折叠 / 展开分组
 #define ID_CD_DELETE 118          // 删除独立倒计时
 #define ID_ITEM_SHOW 119          // 折叠 / 隐藏分组时仍显示该任务（_SHOW）
-#define ID_ITEM_LAST 119
+#define ID_ITEM_LAST 120
 
 #define TIMER_REFRESH 1
 #define TIMER_REMINDER_CHECK 2
 #define TIMER_ANIM 3
 #define TIMER_HOVER_HIDE 4
+#define TIMER_SYNC 5              // 定时同步提醒事项
+#define TIMER_SYNC_SOON 6         // 改动后稍等片刻再同步（合并多次改动）
 
 #define WM_REMINDER_STOP (WM_APP + 1)
+#define WM_SYNC_DONE (WM_APP + 2)
+#define WM_GOOGLE_LOGIN_DONE (WM_APP + 3)
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -138,6 +162,15 @@ static bool g_showHidden = false;               // 临时显示带 _HIDE 的条�
 static bool g_dueShowAbsolute = false;          // 截止时间胶囊显示「剩余时长」(false) 还是「截止时刻」(true)，配置键 DueDisplay
 static int  g_dueInputMode = 1;                 // 倒计时对话框默认页：0 = 截止时间，1 = 剩余时长，配置键 DueInputMode
 static bool g_sinkCompleted = false;            // 勾选完成后是否把已完成项沉到段末，配置键 SinkCompleted（默认不移动）
+// 提醒事项同步（Google Tasks；苹果提醒事项只在 macOS 版）
+static bool g_syncGoogle = false;               // 配置键 SyncGoogle
+static std::wstring g_syncList = L"DesktopTip"; // 配置键 SyncList：不在分组里的待办对应的列表（每个 ## 分组对应同名列表）
+static int g_syncEvery = 5;                     // 配置键 SyncEvery：自动同步间隔（分钟）
+static std::string g_googleClientId;            // 配置键 GoogleClientId
+static std::string g_googleClientSecret;        // 配置键 GoogleClientSecret
+static std::mutex g_syncFileMutex;              // 同步线程写 TODO 文件时与界面线程互斥
+static bool SyncEnabled();
+static void AppendSyncMenu(HMENU hMenu);
 static bool g_hasDuePill = false;               // 当前卡片上是否有截止时间胶囊（需要每秒刷新）
 
 static bool g_alertActive = false;
@@ -471,14 +504,18 @@ static bool ReadTodoFileLinesW(std::vector<std::wstring>& lines)
 
 static bool WriteTodoFileLinesW(const std::vector<std::wstring>& lines)
 {
-    std::ofstream file(TODO_PATH, std::ios::binary | std::ios::trunc);
-    if (!file.is_open()) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_syncFileMutex);
+        std::ofstream file(TODO_PATH, std::ios::binary | std::ios::trunc);
+        if (!file.is_open()) return false;
 
-    for (size_t i = 0; i < lines.size(); ++i) {
-        std::string bytes = WideToUtf8(lines[i]);
-        file.write(bytes.data(), (std::streamsize)bytes.size());
-        if (i + 1 < lines.size()) file.write("\n", 1);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            std::string bytes = WideToUtf8(lines[i]);
+            file.write(bytes.data(), (std::streamsize)bytes.size());
+            if (i + 1 < lines.size()) file.write("\n", 1);
+        }
     }
+    if (hWnd && SyncEnabled()) SetTimer(hWnd, TIMER_SYNC_SOON, 3000, nullptr);   // 稍后把改动同步到提醒事项
     return true;
 }
 
@@ -2166,7 +2203,7 @@ static void HandleItemCommand(HWND hwnd, int id)
         SnapshotRowsForSettle();
         ToggleItemShow(hint, key);
         SetAnimTimer(hwnd);
-    } else if (id == ID_CD_DELETE) {
+    } else if (id == ID_CD_DELETE || id == ID_TASK_DELETE) {
         DeleteItem(hint, key);
         stopAlert = true;
     }
@@ -2435,6 +2472,7 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(hMenu, MF_STRING | (L.show ? MF_CHECKED : MF_UNCHECKED), ID_ITEM_SHOW, L"分组折叠 / 隐藏时仍显示");
                 AppendMenuW(hMenu, MF_STRING, ID_ITEM_HIDE, L.hide ? L"取消隐藏" : L"隐藏");
+                if (!isCd) AppendMenuW(hMenu, MF_STRING, ID_TASK_DELETE, L"删除任务");
             }
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             break;
@@ -2483,6 +2521,7 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
     AppendMenuW(hMenu, MF_STRING, ID_SETTINGS, L"外观设置…");
     std::wstring fontLabel = L"字体：" + (g_fontFamily.empty() ? std::wstring(L"默认") : g_fontFamily) + L"…";
     AppendMenuW(hMenu, MF_STRING, ID_FONT_SELECT, fontLabel.c_str());
+    AppendSyncMenu(hMenu);
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_EDIT,    L"编辑 TODO");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_REFRESH, L"刷新");
@@ -2657,6 +2696,11 @@ void confWrite() {
     ofs << "SinkCompleted: " << (g_sinkCompleted ? 1 : 0) << std::endl;
     ofs << "DueDisplay: " << (g_dueShowAbsolute ? 1 : 0) << std::endl;
     ofs << "DueInputMode: " << g_dueInputMode << std::endl;
+    ofs << "SyncGoogle: " << (g_syncGoogle ? 1 : 0) << std::endl;
+    ofs << "SyncList: " << WideToUtf8(g_syncList) << std::endl;
+    ofs << "SyncEvery: " << g_syncEvery << std::endl;
+    ofs << "GoogleClientId: " << g_googleClientId << std::endl;
+    ofs << "GoogleClientSecret: " << g_googleClientSecret << std::endl;
 }
 
 // 简单的窗口过程，用于绘制文本
@@ -3508,8 +3552,916 @@ void RenderTip(HWND hwnd)
     delete famNum;
 }
 
+// ============================================================================
+//  提醒事项同步（Windows：Google Tasks）
+//  TODO.txt 的「## 提醒事项」分组 ↔ Google Tasks 中同名列表，双向同步勾选、截止时间与增删改。
+//  合并算法见 SyncEngine.h（与 macOS 版一致；苹果提醒事项只能在 macOS 上同步）。
+//  Google 登录：OAuth 2.0 桌面应用流程——浏览器登录，本机 127.0.0.1 回环地址接收授权码（PKCE）。
+//  refresh token 用 DPAPI 加密后存在 C:\ProgramData\DesktopTip\google_token。
+// ============================================================================
+static const char* SYNC_RECORDS_PATH = "C:\\ProgramData\\DesktopTip\\reminders";
+static const char* GOOGLE_TOKEN_PATH = "C:\\ProgramData\\DesktopTip\\google_token";
+
+static std::atomic<bool> g_syncRunning{ false };
+static bool g_syncPending = false;
+static bool g_googleLoginRunning = false;
+static long long g_lastSyncAt = 0;
+static std::wstring g_lastSyncError;
+static fs::file_time_type g_syncSeenMTime{};
+
+static std::string SyncW2U(const std::wstring& w) { return WideToUtf8(w); }
+static std::wstring SyncU2W(const std::string& s) { return MbcToWide(s, CP_UTF8); }
+
+static std::wstring SyncCleanText(std::wstring s)
+{
+    for (auto& c : s) if (c == L'\t' || c == L'\r' || c == L'\n') c = L' ';
+    return TrimCopy(s);
+}
+
+// ---------------------------------------------------------------- 快照文件（与 macOS 同格式）
+static std::vector<rsync::Record> LoadSyncRecords()
+{
+    std::vector<rsync::Record> out;
+    std::ifstream f(SYNC_RECORDS_PATH, std::ios::binary);
+    if (!f.is_open()) return out;
+    std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    for (const std::wstring& line : SplitLinesW(SyncU2W(bytes))) {
+        std::vector<std::wstring> p;
+        size_t st = 0;
+        for (int k = 0; k < 5; ++k) {
+            size_t t = line.find(L'\t', st);
+            if (t == std::wstring::npos) break;
+            p.push_back(line.substr(st, t - st)); st = t + 1;
+        }
+        if (p.size() != 5) continue;     // 旧版（单一列表）记录直接丢弃，按标题重新对应
+        rsync::Record r;
+        r.done = p[0] == L"1";
+        r.due = _wtoi64(p[1].c_str());
+        r.id[rsync::APPLE] = p[2];
+        r.id[rsync::GOOGLE] = p[3];
+        r.list = p[4];
+        r.text = line.substr(st);
+        out.push_back(r);
+    }
+    return out;
+}
+
+static void SaveSyncRecords(const std::vector<rsync::Record>& rs)
+{
+    std::wstring s;
+    for (const auto& r : rs)
+        s += std::wstring(r.done ? L"1" : L"0") + L"\t" + std::to_wstring(r.due) + L"\t" + r.id[0] + L"\t" + r.id[1] + L"\t" +
+             SyncCleanText(r.list) + L"\t" + SyncCleanText(r.text) + L"\n";
+    std::ofstream f(SYNC_RECORDS_PATH, std::ios::binary | std::ios::trunc);
+    std::string b = SyncW2U(s);
+    f.write(b.data(), (std::streamsize)b.size());
+}
+
+// ---------------------------------------------------------------- refresh token（DPAPI 加密）
+static std::string LoadGoogleToken()
+{
+    std::ifstream f(GOOGLE_TOKEN_PATH, std::ios::binary);
+    if (!f.is_open()) return "";
+    std::string enc((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (enc.empty()) return "";
+    DATA_BLOB in{ (DWORD)enc.size(), (BYTE*)enc.data() }, out{};
+    if (!CryptUnprotectData(&in, NULL, NULL, NULL, NULL, 0, &out)) return "";
+    std::string s((const char*)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return s;
+}
+
+static void SaveGoogleToken(const std::string& tok)
+{
+    if (tok.empty()) { std::error_code ec; fs::remove(GOOGLE_TOKEN_PATH, ec); return; }
+    DATA_BLOB in{ (DWORD)tok.size(), (BYTE*)tok.data() }, out{};
+    if (!CryptProtectData(&in, L"DesktopTip Google", NULL, NULL, NULL, 0, &out)) return;
+    std::ofstream f(GOOGLE_TOKEN_PATH, std::ios::binary | std::ios::trunc);
+    f.write((const char*)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+}
+
+static bool GoogleSignedIn() { return !LoadGoogleToken().empty(); }
+static bool SyncEnabled() { return g_syncGoogle && GoogleSignedIn(); }
+
+// ---------------------------------------------------------------- 极简 JSON
+struct JVal {
+    enum T { NUL, BOOL, NUM, STR, ARR, OBJ } t = NUL;
+    bool b = false; double n = 0; std::string s;
+    std::vector<JVal> a;                 // 数组元素
+    std::vector<std::string> keys;       // 对象：keys[i] ↔ a[i]
+    const JVal* get(const char* k) const { if (t != OBJ) return nullptr; for (size_t i = 0; i < keys.size(); ++i) if (keys[i] == k) return &a[i]; return nullptr; }
+    std::string str(const char* k) const { const JVal* v = get(k); return (v && v->t == STR) ? v->s : std::string(); }
+};
+
+static void JSkip(const std::string& s, size_t& i) { while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i; }
+
+static void JAppendUtf8(std::string& out, unsigned cp)
+{
+    if (cp < 0x80) out += (char)cp;
+    else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+    else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+}
+
+static bool JParse(const std::string& s, size_t& i, JVal& v, int depth = 0)
+{
+    if (depth > 64) return false;
+    JSkip(s, i);
+    if (i >= s.size()) return false;
+    char c = s[i];
+    if (c == '{') {
+        v.t = JVal::OBJ; ++i; JSkip(s, i);
+        if (i < s.size() && s[i] == '}') { ++i; return true; }
+        while (true) {
+            JVal k; if (!JParse(s, i, k, depth + 1) || k.t != JVal::STR) return false;
+            JSkip(s, i); if (i >= s.size() || s[i] != ':') return false; ++i;
+            JVal val; if (!JParse(s, i, val, depth + 1)) return false;
+            v.keys.push_back(k.s); v.a.push_back(std::move(val));
+            JSkip(s, i); if (i >= s.size()) return false;
+            if (s[i] == ',') { ++i; continue; }
+            if (s[i] == '}') { ++i; return true; }
+            return false;
+        }
+    }
+    if (c == '[') {
+        v.t = JVal::ARR; ++i; JSkip(s, i);
+        if (i < s.size() && s[i] == ']') { ++i; return true; }
+        while (true) {
+            JVal val; if (!JParse(s, i, val, depth + 1)) return false;
+            v.a.push_back(std::move(val));
+            JSkip(s, i); if (i >= s.size()) return false;
+            if (s[i] == ',') { ++i; continue; }
+            if (s[i] == ']') { ++i; return true; }
+            return false;
+        }
+    }
+    if (c == '"') {
+        v.t = JVal::STR; ++i;
+        while (i < s.size() && s[i] != '"') {
+            if (s[i] != '\\') { v.s += s[i++]; continue; }
+            if (++i >= s.size()) return false;
+            char e = s[i++];
+            switch (e) {
+            case 'n': v.s += '\n'; break; case 't': v.s += '\t'; break; case 'r': v.s += '\r'; break;
+            case 'b': v.s += '\b'; break; case 'f': v.s += '\f'; break;
+            case 'u': {
+                auto hex4 = [&](unsigned& out) -> bool {
+                    if (i + 4 > s.size()) return false;
+                    out = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        char h = s[i + k];
+                        int d = (h >= '0' && h <= '9') ? h - '0' : (h >= 'a' && h <= 'f') ? h - 'a' + 10 : (h >= 'A' && h <= 'F') ? h - 'A' + 10 : -1;
+                        if (d < 0) return false;
+                        out = out * 16 + (unsigned)d;
+                    }
+                    i += 4; return true;
+                };
+                unsigned cp; if (!hex4(cp)) return false;
+                if (cp >= 0xD800 && cp < 0xDC00 && i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                    i += 2; unsigned lo; if (!hex4(lo)) return false;
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                }
+                JAppendUtf8(v.s, cp);
+                break;
+            }
+            default: v.s += e;
+            }
+        }
+        if (i >= s.size()) return false;
+        ++i; return true;
+    }
+    if (s.compare(i, 4, "true") == 0) { v.t = JVal::BOOL; v.b = true; i += 4; return true; }
+    if (s.compare(i, 5, "false") == 0) { v.t = JVal::BOOL; i += 5; return true; }
+    if (s.compare(i, 4, "null") == 0) { v.t = JVal::NUL; i += 4; return true; }
+    size_t st = i;
+    while (i < s.size() && (isdigit((unsigned char)s[i]) || s[i] == '-' || s[i] == '+' || s[i] == '.' || s[i] == 'e' || s[i] == 'E')) ++i;
+    if (st == i) return false;
+    v.t = JVal::NUM; v.n = atof(s.substr(st, i - st).c_str());
+    return true;
+}
+
+static JVal JParseAll(const std::string& s) { JVal v; size_t i = 0; if (!JParse(s, i, v)) v = JVal(); return v; }
+
+static std::string JQuote(const std::string& s)
+{
+    std::string o = "\"";
+    for (unsigned char c : s) {
+        if (c == '"') o += "\\\""; else if (c == '\\') o += "\\\\";
+        else if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+        else o += (char)c;
+    }
+    return o + "\"";
+}
+
+static std::string UrlEncode(const std::string& s)
+{
+    std::string o; char b[4];
+    for (unsigned char c : s) {
+        if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') o += (char)c;
+        else { snprintf(b, sizeof b, "%%%02X", c); o += b; }
+    }
+    return o;
+}
+
+// ---------------------------------------------------------------- HTTPS（WinHTTP）
+struct HttpResult { int status = 0; std::string body; std::wstring error; };
+
+static HttpResult HttpsRequest(const wchar_t* method, const wchar_t* host, const std::string& pathUtf8,
+                               const std::wstring& headers, const std::string& body)
+{
+    HttpResult r;
+    HINTERNET ses = WinHttpOpen(L"DesktopTip/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) ses = WinHttpOpen(L"DesktopTip/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) { r.error = L"无法初始化网络"; return r; }
+    WinHttpSetTimeouts(ses, 15000, 15000, 30000, 30000);
+    HINTERNET con = WinHttpConnect(ses, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    std::wstring path = SyncU2W(pathUtf8);
+    HINTERNET req = con ? WinHttpOpenRequest(con, method, path.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
+    if (req && WinHttpSendRequest(req, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(), (DWORD)-1L,
+                                  body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0)
+        && WinHttpReceiveResponse(req, NULL)) {
+        DWORD code = 0, sz = sizeof(code);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz, WINHTTP_NO_HEADER_INDEX);
+        r.status = (int)code;
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
+            std::string chunk(avail, '\0');
+            DWORD got = 0;
+            if (!WinHttpReadData(req, &chunk[0], avail, &got) || got == 0) break;
+            r.body.append(chunk.data(), got);
+        }
+    } else {
+        r.error = L"网络请求失败（错误 " + std::to_wstring(GetLastError()) + L"）";
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    return r;
+}
+
+// ---------------------------------------------------------------- Google OAuth + Tasks
+struct SyncFail { std::wstring msg; };
+
+struct GoogleClient {
+    std::string clientId, clientSecret, access;
+    long long accessExpiry = 0;
+
+    void EnsureToken() {
+        if (!access.empty() && NowEpoch() < accessExpiry) return;
+        std::string rt = LoadGoogleToken();
+        if (rt.empty()) throw SyncFail{ L"尚未登录 Google" };
+        std::string body = "refresh_token=" + UrlEncode(rt) + "&client_id=" + UrlEncode(clientId) +
+                           "&client_secret=" + UrlEncode(clientSecret) + "&grant_type=refresh_token";
+        HttpResult r = HttpsRequest(L"POST", L"oauth2.googleapis.com", "/token", L"Content-Type: application/x-www-form-urlencoded\r\n", body);
+        JVal j = JParseAll(r.body);
+        std::string err = j.str("error");
+        if (err == "invalid_grant") { SaveGoogleToken(""); throw SyncFail{ L"Google 授权已过期，请重新登录" }; }
+        if (!err.empty()) throw SyncFail{ L"Google 令牌刷新失败：" + SyncU2W(err) };
+        access = j.str("access_token");
+        if (access.empty()) throw SyncFail{ r.error.empty() ? L"Google 令牌刷新失败（HTTP " + std::to_wstring(r.status) + L"）" : r.error };
+        const JVal* ex = j.get("expires_in");
+        accessExpiry = NowEpoch() + (ex ? (long long)ex->n : 0) - 60;
+    }
+
+    JVal Call(const wchar_t* method, const std::string& path, const std::string& body = "") {
+        EnsureToken();
+        std::wstring h = L"Authorization: Bearer " + SyncU2W(access) + L"\r\n";
+        if (!body.empty()) h += L"Content-Type: application/json; charset=utf-8\r\n";
+        HttpResult r = HttpsRequest(method, L"tasks.googleapis.com", "/tasks/v1/" + path, h, body);
+        if (r.status >= 200 && r.status < 300) return r.body.empty() ? JVal() : JParseAll(r.body);
+        JVal j = JParseAll(r.body);
+        const JVal* e = j.get("error");
+        std::string m = e ? e->str("message") : "";
+        throw SyncFail{ L"Google Tasks 请求失败：" + (!m.empty() ? SyncU2W(m) : !r.error.empty() ? r.error : L"HTTP " + std::to_wstring(r.status)) };
+    }
+
+    // 全部任务列表：名称 → id（同名取第一个）
+    std::unordered_map<std::wstring, std::string> Lists() {
+        std::unordered_map<std::wstring, std::string> out;
+        std::string token;
+        do {
+            JVal j = Call(L"GET", "users/@me/lists?maxResults=100" + (token.empty() ? "" : "&pageToken=" + UrlEncode(token)));
+            if (const JVal* items = j.get("items"))
+                for (const JVal& it : items->a) {
+                    std::wstring t = SyncCleanText(SyncU2W(it.str("title")));
+                    if (!it.str("id").empty() && !out.count(t)) out[t] = it.str("id");
+                }
+            token = j.str("nextPageToken");
+        } while (!token.empty());
+        return out;
+    }
+
+    std::string CreateList(const std::wstring& name) {
+        JVal j = Call(L"POST", "users/@me/lists", "{\"title\":" + JQuote(SyncW2U(name)) + "}");
+        if (j.str("id").empty()) throw SyncFail{ L"无法创建 Google 任务列表" };
+        return j.str("id");
+    }
+
+    static long long DueFromGoogle(const std::string& s) {
+        long long e = 0;
+        if (s.size() >= 10 && ParseDueText(SyncU2W(s.substr(0, 10)), e)) return e;   // 只有日期：当天 23:59:59
+        return 0;
+    }
+    static std::string DueToGoogle(long long due) {
+        if (due == 0) return "null";
+        std::tm t = LocalTm(due);
+        char b[40]; snprintf(b, sizeof b, "\"%04d-%02d-%02dT00:00:00.000Z\"", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+        return b;
+    }
+
+    std::vector<rsync::RemoteItem> Tasks(const std::string& list) {
+        std::vector<rsync::RemoteItem> out;
+        std::string token;
+        do {
+            JVal j = Call(L"GET", "lists/" + UrlEncode(list) + "/tasks?maxResults=100&showCompleted=true&showHidden=true" +
+                                  (token.empty() ? "" : "&pageToken=" + UrlEncode(token)));
+            if (const JVal* items = j.get("items")) for (const JVal& it : items->a) {
+                const JVal* del = it.get("deleted");
+                if (del && del->b) continue;
+                if (!it.str("parent").empty()) continue;      // 子任务不参与
+                rsync::RemoteItem r;
+                r.id = SyncU2W(it.str("id"));
+                r.title = SyncCleanText(SyncU2W(it.str("title")));
+                if (r.id.empty() || r.title.empty()) continue;
+                r.done = it.str("status") == "completed";
+                r.due = DueFromGoogle(it.str("due"));
+                out.push_back(r);
+            }
+            token = j.str("nextPageToken");
+        } while (!token.empty());
+        return out;
+    }
+
+    static std::string Body(const rsync::Values& v) {
+        std::string b = "{\"title\":" + JQuote(SyncW2U(v.title)) + ",\"status\":\"" + (v.done ? "completed" : "needsAction") +
+                        "\",\"due\":" + DueToGoogle(v.due);
+        if (!v.done) b += ",\"completed\":null";
+        return b + "}";
+    }
+    std::wstring Add(const std::string& list, const rsync::Values& v) { return SyncU2W(Call(L"POST", "lists/" + UrlEncode(list) + "/tasks", Body(v)).str("id")); }
+    void Update(const std::string& list, const std::wstring& id, const rsync::Values& v) { Call(L"PATCH", "lists/" + UrlEncode(list) + "/tasks/" + UrlEncode(SyncW2U(id)), Body(v)); }
+    void Delete(const std::string& list, const std::wstring& id) { Call(L"DELETE", "lists/" + UrlEncode(list) + "/tasks/" + UrlEncode(SyncW2U(id))); }
+};
+
+static std::string Base64Url(const unsigned char* p, size_t n)
+{
+    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string o;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        o += T[(v >> 18) & 63]; o += T[(v >> 12) & 63];
+        if (i + 1 < n) o += T[(v >> 6) & 63];
+        if (i + 2 < n) o += T[v & 63];
+    }
+    return o;
+}
+
+static bool Sha256(const std::string& in, unsigned char out[32])
+{
+    BCRYPT_ALG_HANDLE alg = NULL; BCRYPT_HASH_HANDLE h = NULL;
+    bool ok = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0
+           && BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) == 0
+           && BCryptHashData(h, (PUCHAR)in.data(), (ULONG)in.size(), 0) == 0
+           && BCryptFinishHash(h, out, 32, 0) == 0;
+    if (h) BCryptDestroyHash(h);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+static std::string QueryParam(const std::string& query, const std::string& key)
+{
+    size_t st = 0;
+    while (st <= query.size()) {
+        size_t amp = query.find('&', st); if (amp == std::string::npos) amp = query.size();
+        std::string kv = query.substr(st, amp - st);
+        size_t eq = kv.find('=');
+        if (eq != std::string::npos && kv.substr(0, eq) == key) {
+            std::string v = kv.substr(eq + 1), o;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (v[i] == '+') o += ' ';
+                else if (v[i] == '%' && i + 2 < v.size()) { o += (char)strtol(v.substr(i + 1, 2).c_str(), nullptr, 16); i += 2; }
+                else o += v[i];
+            }
+            return o;
+        }
+        st = amp + 1;
+    }
+    return "";
+}
+
+// 在后台线程调用：打开浏览器登录，等待回调，换取并保存 refresh token
+static void GoogleLogin(const std::string& clientId, const std::string& clientSecret)
+{
+    unsigned char rnd[32], hash[32];
+    if (BCryptGenRandom(NULL, rnd, sizeof rnd, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) throw SyncFail{ L"无法生成随机数" };
+    std::string verifier = Base64Url(rnd, sizeof rnd);
+    if (!Sha256(verifier, hash)) throw SyncFail{ L"无法计算校验值" };
+    std::string challenge = Base64Url(hash, sizeof hash);
+    BCryptGenRandom(NULL, rnd, 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    std::string state = Base64Url(rnd, 16);
+
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) throw SyncFail{ L"无法初始化网络" };
+    struct WsaGuard { SOCKET s = INVALID_SOCKET; ~WsaGuard() { if (s != INVALID_SOCKET) closesocket(s); WSACleanup(); } } g;
+    g.s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = 0; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int alen = sizeof addr;
+    if (g.s == INVALID_SOCKET || ::bind(g.s, (sockaddr*)&addr, sizeof addr) != 0 || ::listen(g.s, 1) != 0 ||
+        getsockname(g.s, (sockaddr*)&addr, &alen) != 0) throw SyncFail{ L"无法监听本机端口" };
+    std::string redirect = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+
+    std::string url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + UrlEncode(clientId) +
+        "&redirect_uri=" + UrlEncode(redirect) + "&response_type=code&scope=" + UrlEncode("https://www.googleapis.com/auth/tasks") +
+        "&access_type=offline&prompt=consent&code_challenge=" + challenge + "&code_challenge_method=S256&state=" + state;
+    ShellExecuteW(NULL, L"open", SyncU2W(url).c_str(), NULL, NULL, SW_SHOWNORMAL);
+
+    std::string code, err;
+    ULONGLONG deadline = GetTickCount64() + 300000;
+    while (code.empty() && err.empty()) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) throw SyncFail{ L"等待浏览器登录超时" };
+        fd_set fds; FD_ZERO(&fds); FD_SET(g.s, &fds);
+        timeval tv{ (long)((deadline - now) / 1000), 0 };
+        if (select(0, &fds, NULL, NULL, &tv) <= 0) throw SyncFail{ L"等待浏览器登录超时" };
+        SOCKET c = accept(g.s, NULL, NULL);
+        if (c == INVALID_SOCKET) continue;
+        char buf[8192]; int n = recv(c, buf, sizeof buf - 1, 0);
+        std::string req = n > 0 ? std::string(buf, n) : "";
+        std::string msg = "已收到，可以关闭此页面并回到 DesktopTip。";
+        if (req.rfind("GET ", 0) == 0) {
+            size_t sp = req.find(' ', 4);
+            std::string path = req.substr(4, sp == std::string::npos ? std::string::npos : sp - 4);
+            size_t q = path.find('?');
+            std::string query = q == std::string::npos ? "" : path.substr(q + 1);
+            if (!QueryParam(query, "error").empty()) { err = QueryParam(query, "error"); msg = "授权未完成：" + err; }
+            else if (QueryParam(query, "state") == state && !QueryParam(query, "code").empty()) code = QueryParam(query, "code");
+        }
+        std::string html = "<!DOCTYPE html><meta charset=utf-8><title>DesktopTip</title><body style='font:16px \"Microsoft YaHei UI\",sans-serif;padding:40px'><p>" + msg + "</p>";
+        std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: " +
+                           std::to_string(html.size()) + "\r\n\r\n" + html;
+        send(c, resp.data(), (int)resp.size(), 0);
+        closesocket(c);
+    }
+    if (!err.empty()) throw SyncFail{ L"Google 授权未完成（" + SyncU2W(err) + L"）" };
+
+    std::string body = "code=" + UrlEncode(code) + "&client_id=" + UrlEncode(clientId) + "&client_secret=" + UrlEncode(clientSecret) +
+                       "&redirect_uri=" + UrlEncode(redirect) + "&grant_type=authorization_code&code_verifier=" + verifier;
+    HttpResult r = HttpsRequest(L"POST", L"oauth2.googleapis.com", "/token", L"Content-Type: application/x-www-form-urlencoded\r\n", body);
+    JVal j = JParseAll(r.body);
+    std::string rt = j.str("refresh_token");
+    if (rt.empty()) {
+        std::string d = j.str("error_description");
+        throw SyncFail{ L"换取令牌失败：" + (!d.empty() ? SyncU2W(d) : !r.error.empty() ? r.error : L"HTTP " + std::to_wstring(r.status)) };
+    }
+    SaveGoogleToken(rt);
+}
+
+// ---------------------------------------------------------------- TODO 文件中的同步分组
+// 每个一级分组（## 名称）对应一个同名列表；不在分组里的待办对应默认列表
+struct SyncBucket { std::wstring name; std::vector<rsync::LocalItem> items; int insertAt = 0; };
+
+// 按出现顺序返回各分组；insertAt = 从手机新建的条目插入的位置（该分组最后一条待办之后）
+static std::vector<SyncBucket> ScanSyncBuckets(const std::vector<std::wstring>& lines, const std::wstring& defaultList)
+{
+    std::vector<SyncBucket> bs;
+    std::unordered_map<std::wstring, int> index;
+    auto bucket = [&](const std::wstring& name, int insertAt) -> int {
+        auto f = index.find(name);
+        if (f != index.end()) return f->second;
+        SyncBucket b; b.name = name; b.insertAt = insertAt;
+        bs.push_back(b); index[name] = (int)bs.size() - 1;
+        return (int)bs.size() - 1;
+    };
+    bool inGroup = false;
+    std::wstring current;
+    int firstGroupLine = -1;
+    for (int i = 0; i < (int)lines.size(); ++i) {
+        LineInfo L = ParseLine(lines[i]);
+        if (L.kind == LK_HEADING) inGroup = false;
+        else if (L.kind == LK_GROUP_END) { if (L.level <= 1) inGroup = false; }
+        else if (L.kind == LK_GROUP) {
+            if (L.level <= 1) {
+                current = SyncCleanText(L.text); inGroup = true;
+                if (firstGroupLine < 0) firstGroupLine = i;
+                bucket(current, i + 1);
+            }
+        } else if (L.kind == LK_TODO) {
+            std::wstring t = TrimCopy(L.text);
+            if (t.empty() || t.find(L"{{") != std::wstring::npos) continue;
+            int k = bucket(inGroup ? current : defaultList, i);
+            rsync::LocalItem it; it.line = i; it.text = t; it.done = L.ok; it.due = L.hasDue ? L.due : 0;
+            bs[k].items.push_back(it);
+            bs[k].insertAt = i + 1;
+        }
+    }
+    if (!index.count(defaultList)) {
+        // 没有未分组的待办：新条目放在第一个分组之前（没有分组就放到文件末尾）
+        int pos = firstGroupLine >= 0 ? firstGroupLine : (int)lines.size();
+        while (pos > 0 && TrimCopy(lines[pos - 1]).empty()) --pos;
+        bucket(defaultList, pos);
+    }
+    return bs;
+}
+
+static void FillSyncLine(LineInfo& L, const rsync::Values& v)
+{
+    L.text = SyncCleanText(v.title); L.ok = v.done;
+    if (v.due > 0) { L.hasDue = true; L.due = v.due; } else { L.hasDue = false; L.repeat = 0; }
+}
+
+// OP_ADD 的 line 字段是插入位置
+static std::vector<std::wstring> ApplySyncLocalOps(const std::vector<std::wstring>& lines, const std::vector<rsync::LocalOp>& ops)
+{
+    std::unordered_map<int, rsync::Values> updates;
+    std::unordered_map<int, std::vector<std::wstring>> adds;
+    std::vector<bool> del(lines.size(), false);
+    for (const auto& op : ops) {
+        if (op.kind == rsync::OP_UPDATE) updates[op.line] = op.v;
+        else if (op.kind == rsync::OP_DELETE) { if (op.line >= 0 && op.line < (int)lines.size()) del[op.line] = true; }
+        else { LineInfo L; L.kind = LK_TODO; L.lead = L"- "; FillSyncLine(L, op.v); adds[op.line].push_back(FormatLine(L)); }
+    }
+    std::vector<std::wstring> out;
+    for (int i = 0; i <= (int)lines.size(); ++i) {
+        auto a = adds.find(i);
+        if (a != adds.end()) out.insert(out.end(), a->second.begin(), a->second.end());
+        if (i == (int)lines.size() || del[i]) continue;
+        auto u = updates.find(i);
+        if (u != updates.end()) { LineInfo L = ParseLine(lines[i]); FillSyncLine(L, u->second); out.push_back(FormatLine(L)); }
+        else out.push_back(lines[i]);
+    }
+    return out;
+}
+
+static long long SyncDayKey(long long e) { std::tm t = LocalTm(e); return (t.tm_year + 1900) * 10000LL + (t.tm_mon + 1) * 100 + t.tm_mday; }
+static long long SyncWithDay(long long dayFrom, long long timeFrom)
+{
+    std::tm d = LocalTm(dayFrom), t = LocalTm(timeFrom);
+    return LocalEpoch(d.tm_year + 1900, d.tm_mon + 1, d.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+}
+
+// ---------------------------------------------------------------- 一次完整的同步（后台线程）
+struct SyncJob { std::string todoPath, clientId, clientSecret; std::wstring list; };
+
+static std::wstring RunSync(const SyncJob& job, bool& retry)
+{
+    retry = false;
+    std::vector<std::wstring> errors;
+    auto joined = [&]() { std::wstring s; for (auto& e : errors) { if (!s.empty()) s += L"；"; s += e; } return s; };
+
+    std::string original;
+    {
+        std::ifstream f(job.todoPath, std::ios::binary);
+        if (!f.is_open()) return L"读不到 TODO 文件";
+        original.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    std::vector<std::wstring> lines = SplitLinesW(DecodeAutoToUtf16(original));
+    std::vector<SyncBucket> buckets = ScanSyncBuckets(lines, job.list);
+    std::vector<rsync::Record> all = LoadSyncRecords();
+
+    GoogleClient gc; gc.clientId = job.clientId; gc.clientSecret = job.clientSecret;
+    std::unordered_map<std::wstring, std::string> lists;
+    try { lists = gc.Lists(); } catch (const SyncFail& e) { errors.push_back(e.msg); return joined(); }
+
+    auto inBuckets = [&](const std::wstring& n) { for (auto& b : buckets) if (b.name == n) return true; return false; };
+    std::vector<rsync::Record> newRecords;
+    for (auto& r : all) if (!inBuckets(r.list)) newRecords.push_back(r);   // 分组已不存在的记录原样保留
+    std::vector<rsync::LocalOp> localOps;
+    bool opFailed = false;   // 有远端操作失败时不保存快照，下一轮重新合并
+
+    for (const SyncBucket& b : buckets) {
+        rsync::Input in;
+        in.local = b.items;
+        for (auto& r : all) if (r.list == b.name) in.records.push_back(r);
+        std::string listId;
+        try {
+            auto f = lists.find(b.name);
+            if (f != lists.end()) listId = f->second;
+            else if (!b.items.empty()) { listId = gc.CreateList(b.name); lists[b.name] = listId; }
+            if (!listId.empty()) { in.remote[rsync::GOOGLE] = gc.Tasks(listId); in.sideOn[rsync::GOOGLE] = true; }
+        } catch (const SyncFail& e) { errors.push_back(e.msg); }
+        if (!in.sideOn[rsync::GOOGLE]) { newRecords.insert(newRecords.end(), in.records.begin(), in.records.end()); continue; }
+
+        rsync::Plan plan = rsync::PlanSync(in, SyncDayKey, SyncWithDay);
+        try {
+            for (const auto& op : plan.remote[rsync::GOOGLE]) {
+                if (op.kind == rsync::OP_ADD) plan.records[op.record].id[rsync::GOOGLE] = gc.Add(listId, op.v);
+                else if (op.kind == rsync::OP_UPDATE) gc.Update(listId, op.id, op.v);
+                else gc.Delete(listId, op.id);
+            }
+        } catch (const SyncFail& e) { errors.push_back(e.msg); opFailed = true; }
+        for (auto r : plan.records) { r.list = b.name; newRecords.push_back(r); }
+        for (auto op : plan.local) { if (op.kind == rsync::OP_ADD) op.line = b.insertAt; localOps.push_back(op); }
+    }
+
+    if (!localOps.empty()) {
+        std::vector<std::wstring> out = ApplySyncLocalOps(lines, localOps);
+        std::lock_guard<std::mutex> lk(g_syncFileMutex);
+        std::ifstream f(job.todoPath, std::ios::binary);
+        std::string now((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        f.close();
+        if (now != original) { retry = true; return joined(); }    // 期间文件被改过：下一轮重新合并
+        std::ofstream o(job.todoPath, std::ios::binary | std::ios::trunc);
+        if (!o.is_open()) { retry = true; return joined(); }
+        for (size_t i = 0; i < out.size(); ++i) {
+            std::string bb = WideToUtf8(out[i]);
+            o.write(bb.data(), (std::streamsize)bb.size());
+            if (i + 1 < out.size()) o.write("\n", 1);
+        }
+    }
+    if (!opFailed) SaveSyncRecords(newRecords);
+    return joined();
+}
+
+static void SyncNow(HWND hwnd)
+{
+    if (!SyncEnabled()) return;
+    if (g_syncRunning) { g_syncPending = true; return; }
+    g_syncRunning = true;
+    SyncJob job{ TODO_PATH, g_googleClientId, g_googleClientSecret, g_syncList };
+    std::thread([hwnd, job]() {
+        bool retry = false;
+        std::wstring err = RunSync(job, retry);
+        PostMessageW(hwnd, WM_SYNC_DONE, retry ? 1 : 0, (LPARAM)new std::wstring(err));
+    }).detach();
+}
+
+static void SyncSoon(HWND hwnd, UINT ms = 3000)
+{
+    if (SyncEnabled()) SetTimer(hwnd, TIMER_SYNC_SOON, ms, nullptr);
+}
+
+static void SyncReschedule(HWND hwnd)
+{
+    SetTimer(hwnd, TIMER_SYNC, (UINT)(std::max)(1, g_syncEvery) * 60000u, nullptr);
+}
+
+// TODO 文件被外部改动（编辑器保存 / 网盘同步）时，稍后同步一次
+static void SyncCheckFileChanged(HWND hwnd)
+{
+    std::error_code ec;
+    auto t = fs::last_write_time(TODO_PATH, ec);
+    if (ec) return;
+    if (g_syncSeenMTime != fs::file_time_type{} && t != g_syncSeenMTime) SyncSoon(hwnd);
+    g_syncSeenMTime = t;
+}
+
+static void GoogleLoginAsync(HWND hwnd)
+{
+    if (g_googleLoginRunning) return;
+    g_googleLoginRunning = true;
+    std::string id = g_googleClientId, secret = g_googleClientSecret;
+    std::thread([hwnd, id, secret]() {
+        std::wstring err;
+        try { GoogleLogin(id, secret); } catch (const SyncFail& e) { err = e.msg; }
+        PostMessageW(hwnd, WM_GOOGLE_LOGIN_DONE, 0, (LPARAM)new std::wstring(err));
+    }).detach();
+}
+
+static void GoogleSignOut()
+{
+    std::string rt = LoadGoogleToken();
+    SaveGoogleToken("");
+    auto rs = LoadSyncRecords();
+    for (auto& r : rs) r.id[rsync::GOOGLE].clear();    // 下次登录（可能换了账号）时按标题重新对应
+    SaveSyncRecords(rs);
+    if (!rt.empty()) std::thread([rt]() {
+        HttpsRequest(L"POST", L"oauth2.googleapis.com", "/revoke", L"Content-Type: application/x-www-form-urlencoded\r\n", "token=" + UrlEncode(rt));
+    }).detach();
+}
+
+static std::wstring SyncStatusText()
+{
+    if (g_googleLoginRunning) return L"正在等待浏览器登录…";
+    if (g_syncRunning) return L"正在同步…";
+    if (!g_lastSyncError.empty()) {
+        std::wstring e = g_lastSyncError;
+        if (e.size() > 40) e = e.substr(0, 40) + L"…";
+        return L"⚠ " + e;
+    }
+    if (g_lastSyncAt) {
+        std::tm t = LocalTm(g_lastSyncAt);
+        wchar_t b[40]; swprintf(b, 40, L"上次同步：%02d:%02d", t.tm_hour, t.tm_min);
+        return b;
+    }
+    return SyncEnabled() ? L"尚未同步" : L"未开启同步";
+}
+
+// ---------------------------------------------------------------- 同步设置对话框
+#define IDC_SYNC_EDIT_FIRST 3001   // 3001..3005
+#define IDC_SYNC_SAVE 3010
+#define IDC_SYNC_SAVE_LOGIN 3011
+
+struct SyncDlgState {
+    double k = 1; HFONT font = NULL, fontBold = NULL, fontSmall = NULL;
+    HWND edits[5] = {};
+    std::wstring vals[5];
+    int result = 0;   // 0 取消，1 保存，2 保存并登录
+};
+
+static LRESULT CALLBACK SyncDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    SyncDlgState* s = (SyncDlgState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        s = (SyncDlgState*)((CREATESTRUCTW*)lParam)->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)s);
+        HINSTANCE hi = GetModuleHandle(NULL);
+        double k = s->k;
+        auto X = [k](int v) { return (int)(v * k + 0.5); };
+        auto mk = [&](DWORD ex, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, HFONT f) {
+            HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, X(x), X(y), X(w), X(h), hwnd, (HMENU)(INT_PTR)id, hi, NULL);
+            SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
+            return c;
+        };
+        const int W = 440, P = 22;
+        int y = 16;
+        mk(0, L"STATIC", L"提醒事项同步设置", 0, P, y, W - 2 * P, 24, 0, s->fontBold);
+        y += 28;
+        mk(0, L"STATIC", L"TODO 中每个一级分组（## 名称）对应 Google Tasks 中的同名列表，不在分组里的待办对应下面的默认列表；勾选、截止日期、增删改双向同步。需要你自己的 Google OAuth 客户端（桌面应用类型），步骤见 README。苹果提醒事项请在 macOS 版中开启。",
+           SS_NOPREFIX, P, y, W - 2 * P, 58, 0, s->fontSmall);
+        y += 64;
+        static const wchar_t* labels[4] = { L"未分组待办对应的列表名", L"自动同步间隔（分钟）", L"Google OAuth 客户端 ID", L"Google OAuth 客户端密钥" };
+        for (int i = 0; i < 4; ++i) {
+            mk(0, L"STATIC", labels[i], 0, P, y, W - 2 * P, 20, 0, s->font);
+            y += 22;
+            s->edits[i] = mk(WS_EX_CLIENTEDGE, L"EDIT", s->vals[i].c_str(), WS_TABSTOP | ES_AUTOHSCROLL | (i == 3 ? ES_PASSWORD : 0),
+                             P, y, W - 2 * P, 28, IDC_SYNC_EDIT_FIRST + i, s->font);
+            y += 38;
+        }
+        y += 6;
+        mk(0, L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON, P, y, 90, 32, IDC_SYNC_SAVE, s->font);
+        mk(0, L"BUTTON", L"保存并登录 Google", WS_TABSTOP, P + 100, y, 170, 32, IDC_SYNC_SAVE_LOGIN, s->font);
+        mk(0, L"BUTTON", L"取消", WS_TABSTOP, W - P - 90, y, 90, 32, IDCANCEL, s->font);
+        SetFocus(s->edits[0]);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+        SetBkColor((HDC)wParam, RGB(255, 255, 255));
+        return (LRESULT)GetStockObject(WHITE_BRUSH);
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (id == IDC_SYNC_SAVE || id == IDOK || id == IDC_SYNC_SAVE_LOGIN) {
+            for (int i = 0; i < 4; ++i) {
+                wchar_t buf[1024] = { 0 };
+                GetWindowTextW(s->edits[i], buf, 1024);
+                s->vals[i] = TrimCopy(buf);
+            }
+            s->result = id == IDC_SYNC_SAVE_LOGIN ? 2 : 1;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == IDCANCEL) { DestroyWindow(hwnd); return 0; }
+        break;
+    }
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// 返回 0 取消，1 保存，2 保存并登录
+static int ShowSyncSettings(HWND owner)
+{
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW wc = { 0 };
+        wc.lpfnWndProc = SyncDialogProc;
+        wc.hInstance = GetModuleHandle(NULL);
+        wc.lpszClassName = L"DesktopTipSyncDialog";
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+        wc.hIcon = LoadIcon(GetModuleHandle(NULL), MAKEINTRESOURCE(IDI_DESKTOPTIP));
+        RegisterClassW(&wc);
+        registered = true;
+    }
+    SyncDlgState st;
+    HDC sdc = GetDC(NULL);
+    st.k = (std::max)(1.0, GetDeviceCaps(sdc, LOGPIXELSY) / 96.0);
+    ReleaseDC(NULL, sdc);
+    st.font = CreateFontW(-(int)(14 * st.k), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    st.fontBold = CreateFontW(-(int)(17 * st.k), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    st.fontSmall = CreateFontW(-(int)(12.5 * st.k), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    st.vals[0] = g_syncList;
+    st.vals[1] = std::to_wstring(g_syncEvery);
+    st.vals[2] = SyncU2W(g_googleClientId);
+    st.vals[3] = SyncU2W(g_googleClientSecret);
+
+    int clientH = 16 + 28 + 64 + 4 * 60 + 6 + 32 + 20;
+    RECT rc = { 0, 0, (LONG)(440 * st.k), (LONG)(clientH * st.k) };
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+    AdjustWindowRectEx(&rc, style, FALSE, ex);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    RECT wa;
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+    HWND dlg = CreateWindowExW(ex, L"DesktopTipSyncDialog", L"提醒事项同步", style,
+        wa.left + ((wa.right - wa.left) - w) / 2, wa.top + ((wa.bottom - wa.top) - h) / 2, w, h, owner, NULL, GetModuleHandle(NULL), &st);
+    if (dlg) {
+        ShowWindow(dlg, SW_SHOW);
+        SetForegroundWindow(dlg);
+        if (owner) EnableWindow(owner, FALSE);
+        MSG msg; BOOL gm = TRUE;
+        while (IsWindow(dlg) && (gm = GetMessageW(&msg, NULL, 0, 0)) > 0) {
+            if (!IsDialogMessageW(dlg, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        }
+        if (owner) EnableWindow(owner, TRUE);
+        if (gm == 0) PostQuitMessage((int)msg.wParam);
+    }
+    DeleteObject(st.font); DeleteObject(st.fontBold); DeleteObject(st.fontSmall);
+    if (st.result) {
+        if (!st.vals[0].empty()) g_syncList = st.vals[0];
+        int every = _wtoi(st.vals[1].c_str());
+        if (every > 0) g_syncEvery = (std::min)(1440, every);
+        g_googleClientId = SyncW2U(st.vals[2]);
+        g_googleClientSecret = SyncW2U(st.vals[3]);
+    }
+    return st.result;
+}
+
+static void StartGoogleSignIn(HWND hwnd)
+{
+    if (g_googleClientId.empty() || g_googleClientSecret.empty()) {
+        int r = ShowSyncSettings(hwnd);
+        if (!r) return;
+        confWrite();
+        SyncReschedule(hwnd);
+        if (g_googleClientId.empty() || g_googleClientSecret.empty()) {
+            MessageBoxW(hwnd, L"请先填写 Google OAuth 客户端 ID 和密钥。", L"DesktopTip", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+    }
+    GoogleLoginAsync(hwnd);
+}
+
+// WM_COMMAND 中的同步菜单项；处理了返回 true
+static bool HandleSyncCommand(HWND hwnd, int id)
+{
+    switch (id) {
+    case ID_SYNC_NOW: SyncNow(hwnd); return true;
+    case ID_SYNC_GOOGLE:
+        if (g_syncGoogle && GoogleSignedIn()) { g_syncGoogle = false; confWrite(); return true; }
+        g_syncGoogle = true; confWrite();
+        if (GoogleSignedIn()) SyncNow(hwnd); else StartGoogleSignIn(hwnd);
+        return true;
+    case ID_SYNC_LOGIN: StartGoogleSignIn(hwnd); return true;
+    case ID_SYNC_LOGOUT: GoogleSignOut(); g_syncGoogle = false; confWrite(); return true;
+    case ID_SYNC_SETTINGS: {
+        int r = ShowSyncSettings(hwnd);
+        if (!r) return true;
+        confWrite();
+        SyncReschedule(hwnd);
+        if (r == 2) StartGoogleSignIn(hwnd); else SyncNow(hwnd);
+        return true;
+    }
+    }
+    return false;
+}
+
+static void AppendSyncMenu(HMENU hMenu)
+{
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, SyncStatusText().c_str());
+    AppendMenuW(m, MF_STRING | ((SyncEnabled() && !g_syncRunning) ? 0 : MF_GRAYED), ID_SYNC_NOW, L"立即同步");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING | ((g_syncGoogle && GoogleSignedIn()) ? MF_CHECKED : 0), ID_SYNC_GOOGLE, L"同步 Google Tasks");
+    if (GoogleSignedIn()) AppendMenuW(m, MF_STRING, ID_SYNC_LOGOUT, L"退出 Google 登录");
+    else AppendMenuW(m, MF_STRING | (g_googleLoginRunning ? MF_GRAYED : 0), ID_SYNC_LOGIN, L"登录 Google…");
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"苹果提醒事项：请在 macOS 版中同步");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, ID_SYNC_SETTINGS, L"同步设置…");
+    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)m, L"提醒事项同步");
+}
+
+// 窗口消息：同步 / 登录完成；处理了返回 true
+static bool HandleSyncMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_SYNC_DONE) {
+        std::unique_ptr<std::wstring> err((std::wstring*)lParam);
+        g_syncRunning = false;
+        g_lastSyncError = *err;
+        if (err->empty()) g_lastSyncAt = NowEpoch();
+        std::error_code ec;
+        g_syncSeenMTime = fs::last_write_time(TODO_PATH, ec);   // 自己写的改动不再触发同步
+        RenderTip(hwnd);
+        if (wParam || g_syncPending) { g_syncPending = false; SyncSoon(hwnd, 1500); }
+        return true;
+    }
+    if (message == WM_GOOGLE_LOGIN_DONE) {
+        std::unique_ptr<std::wstring> err((std::wstring*)lParam);
+        g_googleLoginRunning = false;
+        if (!err->empty()) { MessageBoxW(hwnd, err->c_str(), L"Google 登录失败", MB_OK | MB_ICONWARNING); return true; }
+        g_syncGoogle = true; confWrite();
+        SyncNow(hwnd);
+        return true;
+    }
+    if (message == WM_TIMER && wParam == TIMER_SYNC_SOON) { KillTimer(hwnd, TIMER_SYNC_SOON); SyncNow(hwnd); return true; }
+    if (message == WM_TIMER && wParam == TIMER_SYNC) { SyncNow(hwnd); return true; }
+    return false;
+}
+
 LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
+    if (HandleSyncMessage(hWnd, message, wParam, lParam)) return 0;
     switch (message)
     {
     case WM_CREATE:
@@ -3522,6 +4474,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         ReleaseDC(hWnd, hdc);
         SetTimer(hWnd, TIMER_REFRESH, 60000, nullptr);
         SetTimer(hWnd, TIMER_REMINDER_CHECK, 1000, nullptr);
+        SyncReschedule(hWnd);
+        SetTimer(hWnd, TIMER_SYNC_SOON, 3000, nullptr);   // 启动后同步一次
         return 0;
     }
     case WM_WINDOWPOSCHANGING:
@@ -3641,6 +4595,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
         break;
     case WM_COMMAND:
+        if (HandleSyncCommand(hWnd, LOWORD(wParam))) break;
         if (LOWORD(wParam) == ID_TRAY_EXIT) {
             // 用户选择退出，退出程序
             PostMessage(hWnd, WM_CLOSE, 0, 0);
@@ -3859,6 +4814,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             RenderTip(hWnd);
+            SyncCheckFileChanged(hWnd);
         }
         if (wParam == TIMER_REMINDER_CHECK) {
             CheckDeadlines(hWnd);
@@ -4177,6 +5133,23 @@ void readFromFile(int& x, int& y) {
         }
         else if (line.find("DueInputMode:") == 0) {
             g_dueInputMode = (std::atoi(line.substr(line.find(":") + 1).c_str()) == 0) ? 0 : 1;
+        }
+        else if (line.find("SyncGoogle:") == 0) {
+            g_syncGoogle = (std::atoi(line.substr(line.find(":") + 1).c_str()) != 0);
+        }
+        else if (line.find("SyncList:") == 0) {
+            std::wstring v = TrimCopy(DecodeAutoToUtf16(line.substr(line.find(":") + 1)));
+            if (!v.empty()) g_syncList = v;
+        }
+        else if (line.find("SyncEvery:") == 0) {
+            int v = std::atoi(line.substr(line.find(":") + 1).c_str());
+            if (v > 0) g_syncEvery = (std::min)(1440, v);
+        }
+        else if (line.find("GoogleClientId:") == 0 || line.find("GoogleClientSecret:") == 0) {
+            std::string v = line.substr(line.find(":") + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\r' || v.back() == '\t')) v.pop_back();
+            (line[6] == 'C' && line[12] == 'I' ? g_googleClientId : g_googleClientSecret) = v;
         }
     }
 
