@@ -40,6 +40,7 @@ It keeps the few things that matter today, plus countdowns and date info, in fro
 - [Deadlines and countdowns](#deadlines-and-countdowns)
 - [Display modes and smart surfacing](#display-modes-and-smart-surfacing)
 - [Interface and controls](#interface-and-controls)
+- [Sync with Apple Reminders / Google Tasks](#sync-with-apple-reminders--google-tasks)
 - [Configuration](#configuration)
 - [Platform differences](#platform-differences)
 - [FAQ](#faq)
@@ -168,6 +169,39 @@ Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) ar
 | Double-click the card | Edit the TODO file (macOS: built-in editor window, ⌘S to save; "用默认应用打开" still opens it in another app) |
 | Right-click | Menu; on a row, row-specific actions appear first |
 
+## Sync with Apple Reminders / Google Tasks
+
+To-dos under the `## 提醒事项` group of the TODO file can be synced both ways with a list named `DesktopTip` in **Apple Reminders** and **Google Tasks** (Google Assistant / Calendar reminders now live in Google Tasks):
+
+- Create, rename, complete, set a deadline or delete on any side and the others follow;
+- The group and list names can be changed in "提醒事项同步 → 同步设置…"; if the group does not exist yet it is appended to the file the first time items come in;
+- Only direct items of the group are synced (sub-groups, `{{…}}` placeholder lines and `/30m` repeat intervals are not); Google Tasks stores dates only, so the time of day stays in the TODO file;
+- On the first sync, items with the same title are merged rather than duplicated; if several sides changed the same item, the TODO file wins, then Apple, then Google;
+- Syncs every few minutes (default 5, configurable), after the TODO file changes, after the Reminders app changes, or on "立即同步".
+
+| Platform | Apple Reminders | Google Tasks |
+|---|---|---|
+| macOS | ✓ (system API; asks for Reminders permission once) | ✓ |
+| Windows | Apple offers no Windows API; if the TODO file is shared through a sync folder, let the Mac do it | ✓ |
+
+### Apple Reminders (macOS)
+
+Right-click the card (or the menu bar icon) → "提醒事项同步" → tick "同步苹果提醒事项" and allow access. A `DesktopTip` list appears in Reminders (in the default account, usually iCloud, so it shows up on iPhone/iPad too). If you denied access, enable DesktopTip under System Settings → Privacy & Security → Reminders. Because the app is ad-hoc signed, macOS may ask again after an update.
+
+### Google Tasks (macOS / Windows)
+
+Google requires every desktop program to use its own OAuth client, created in your own Google account (free, about 5 minutes, once):
+
+1. Open the [Google Cloud console](https://console.cloud.google.com/) and create a project (any name).
+2. In "APIs & Services → Library", search for **Google Tasks API** and click Enable.
+3. Open "Google Auth Platform" (or "OAuth consent screen"): any app name, user type **External**, your email; under "Audience → Test users" **add your own Google account**.
+4. In "Clients → Create client", choose **Desktop app**, then copy the **Client ID** and **Client secret**.
+5. In DesktopTip: "提醒事项同步 → 同步设置…", paste both and click "保存并登录 Google". Your browser opens the Google sign-in; on "Google hasn't verified this app" click Continue and allow access to Google Tasks. Close the page once it says it was received.
+
+While the app is in "Testing", Google expires the authorization **every 7 days**. The menu then shows "Google 授权已过期"; click "登录 Google…" to sign in again — synced data is unaffected. To avoid this you can publish the app under "Audience" (personal use needs no review, though Google sometimes asks for more branding details first).
+
+Sync state is kept in a `reminders` file next to the config; the Google credential is stored in `google_token` (encrypted with DPAPI on Windows). "退出 Google 登录" revokes and deletes it.
+
 ## Configuration
 
 The config file is `key: value` per line, written automatically; manual edits take effect on restart.
@@ -190,6 +224,11 @@ The config file is `key: value` per line, written automatically; manual edits ta
 | `DueDisplay` | Deadline pill shows `0` remaining / `1` deadline | `0` |
 | `DueInputMode` | Countdown dialog opens on `0` deadline / `1` remaining | `1` |
 | `CountdownRepeat` | Default for "repeat" in the new-countdown dialog | `0` |
+| `SyncApple` | Sync with Apple Reminders (macOS only) | `0` |
+| `SyncGoogle` | Sync with Google Tasks | `0` |
+| `SyncGroup` / `SyncList` | Synced group / list name in Reminders and Google Tasks | `提醒事项` / `DesktopTip` |
+| `SyncEvery` | Auto-sync interval (minutes) | `5` |
+| `GoogleClientId` / `GoogleClientSecret` | Your own Google OAuth desktop client | empty |
 
 The `deadlines` file only records when each deadline was set (for the progress ring) and whether it has fired; the deadline itself always lives in the TODO file. Both platforms use the same keys; `Window_X/Y` depend on each system's screen coordinates, so share the TODO file rather than the config.
 

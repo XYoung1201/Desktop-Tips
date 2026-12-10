@@ -8,8 +8,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # Universal binary (Apple Silicon + Intel); falls back to the host arch if the Intel toolchain is unavailable
-swiftc -O -swift-version 5 -target arm64-apple-macos13.0 main.swift -o build/DesktopTip-arm64
-if swiftc -O -swift-version 5 -target x86_64-apple-macos13.0 main.swift -o build/DesktopTip-x86_64 2>/dev/null; then
+swiftc -O -swift-version 5 -target arm64-apple-macos13.0 main.swift Sync.swift -o build/DesktopTip-arm64
+if swiftc -O -swift-version 5 -target x86_64-apple-macos13.0 main.swift Sync.swift -o build/DesktopTip-x86_64 2>/dev/null; then
   lipo -create build/DesktopTip-arm64 build/DesktopTip-x86_64 -output "$APP/Contents/MacOS/DesktopTip"
 else
   echo "x86_64 slice unavailable here; building arm64 only"
@@ -44,6 +44,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSRemindersUsageDescription</key><string>DesktopTip 会把 TODO 中「提醒事项」分组的待办与「提醒事项」App 双向同步。</string>
+  <key>NSRemindersFullAccessUsageDescription</key><string>DesktopTip 会把 TODO 中「提醒事项」分组的待办与「提醒事项」App 双向同步。</string>
 </dict></plist>
 EOF
 

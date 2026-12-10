@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'DesktopTip.*'
+      - 'SyncEngine.h'
       - 'Resource.h'
       - 'framework.h'
       - 'targetver.h'

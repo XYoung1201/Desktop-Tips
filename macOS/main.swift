@@ -33,6 +33,14 @@ struct Config {
     var dueShowAbsolute = false  // 截止时间胶囊显示截止时刻（true）还是剩余时长（false）
     var dueInputMode = 1         // 倒计时对话框默认页：0 = 截止时间，1 = 剩余时长
     var sinkCompleted = false    // 勾选完成后是否把已完成项沉到段末（默认原位不动）
+    // 提醒事项同步（见 Sync.swift）
+    var syncApple = false        // 与苹果「提醒事项」同步
+    var syncGoogle = false       // 与 Google Tasks 同步
+    var syncGroup = "提醒事项"   // TODO.txt 中参与同步的分组（## 提醒事项）
+    var syncList = "DesktopTip"  // 苹果提醒事项 / Google Tasks 里对应的列表名
+    var syncEvery = 5            // 自动同步间隔（分钟）
+    var googleClientId = ""
+    var googleClientSecret = ""
 
     var textColor: NSColor { NSColor(srgbRed: CGFloat(text.r) / 255, green: CGFloat(text.g) / 255, blue: CGFloat(text.b) / 255, alpha: 1) }
     var bgColor: NSColor { NSColor(srgbRed: CGFloat(bg.r) / 255, green: CGFloat(bg.g) / 255, blue: CGFloat(bg.b) / 255, alpha: 1) }
@@ -70,6 +78,13 @@ struct Config {
             case "DueDisplay": c.dueShowAbsolute = n != 0
             case "DueInputMode": c.dueInputMode = n == 0 ? 0 : 1
             case "SinkCompleted": c.sinkCompleted = n != 0
+            case "SyncApple": c.syncApple = n != 0
+            case "SyncGoogle": c.syncGoogle = n != 0
+            case "SyncGroup": if !val.isEmpty { c.syncGroup = val }
+            case "SyncList": if !val.isEmpty { c.syncList = val }
+            case "SyncEvery": c.syncEvery = max(1, min(1440, n))
+            case "GoogleClientId": c.googleClientId = val
+            case "GoogleClientSecret": c.googleClientSecret = val
             default: break
             }
         }
@@ -88,6 +103,8 @@ struct Config {
         out += "HoverHide: \(hoverHide ? 1 : 0)\nShowHidden: \(showHidden ? 1 : 0)\nSinkCompleted: \(sinkCompleted ? 1 : 0)\n"
         out += "DueDisplay: \(dueShowAbsolute ? 1 : 0)\nDueInputMode: \(dueInputMode)\n"
         out += "SurfaceLead: \(surfaceLead)\nSurfaceEvery: \(surfaceEvery)\nHoverHideDelay: \(hoverHideDelay)\n"
+        out += "SyncApple: \(syncApple ? 1 : 0)\nSyncGoogle: \(syncGoogle ? 1 : 0)\nSyncGroup: \(syncGroup)\nSyncList: \(syncList)\n"
+        out += "SyncEvery: \(syncEvery)\nGoogleClientId: \(googleClientId)\nGoogleClientSecret: \(googleClientSecret)\n"
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         try? out.write(to: configURL, atomically: true, encoding: .utf8)
     }
@@ -1759,6 +1776,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in self?.menuTracking = true }
         NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in self?.menuTracking = false }
+
+        ReminderSync.shared.onFinish = { [weak self] in self?.refresh(force: true) }
+        ReminderSync.shared.start()
     }
 
     /// 菜单栏图标：细线圆环 + 对勾 + 一小段进度弧（模板图，随系统明暗自动着色）
@@ -1893,7 +1913,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func refresh(force: Bool = false) {
         let sig = (try? FileManager.default.attributesOfItem(atPath: cfg.todoPath)[.modificationDate] as? Date) ?? nil
         if !force && sig == lastMTime && !contentHasPlaceholders { return }
-        if sig != lastMTime { editor?.fileChangedOnDisk() }
+        if sig != lastMTime {
+            editor?.fileChangedOnDisk()
+            if lastMTime != nil { ReminderSync.shared.syncSoon() }   // TODO 文件变了：稍后同步到提醒事项
+        }
         lastMTime = sig
         let size = card.relayout()
         let top = NSPoint(x: window.frame.minX, y: window.frame.maxY)
@@ -2026,6 +2049,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         submenu(m, "显示模式", mode)
         add(m, "外观设置…", #selector(showSettings))
+        let rs = ReminderSync.shared
+        let sync = NSMenu()
+        add(sync, rs.statusText, nil, enabled: false)
+        add(sync, "立即同步", #selector(syncNowAction), enabled: rs.enabled && !rs.running)
+        sync.addItem(.separator())
+        add(sync, "同步苹果提醒事项", #selector(toggleSyncApple), checked: cfg.syncApple)
+        add(sync, "同步 Google Tasks", #selector(toggleSyncGoogle), checked: cfg.syncGoogle && rs.googleSignedIn)
+        if rs.googleSignedIn { add(sync, "退出 Google 登录", #selector(googleSignOut)) }
+        else { add(sync, "登录 Google…", #selector(googleSignIn)) }
+        sync.addItem(.separator())
+        add(sync, "同步设置…", #selector(showSyncSettings))
+        submenu(m, "提醒事项同步", sync)
         m.addItem(.separator())
         add(m, "编辑 TODO", #selector(editTodoAction))
         add(m, "用默认应用打开", #selector(openExternally))
@@ -2035,6 +2070,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         m.addItem(.separator())
         add(m, "退出", #selector(quit))
         return m
+    }
+
+    // MARK: Reminders sync
+
+    @objc func syncNowAction() { ReminderSync.shared.syncNow() }
+    @objc func toggleSyncApple() {
+        cfg.syncApple.toggle(); saveConfig()
+        if cfg.syncApple { ReminderSync.shared.syncNow() }
+    }
+    @objc func toggleSyncGoogle() {
+        if cfg.syncGoogle && ReminderSync.shared.googleSignedIn { cfg.syncGoogle = false; saveConfig(); return }
+        cfg.syncGoogle = true; saveConfig()
+        if ReminderSync.shared.googleSignedIn { ReminderSync.shared.syncNow() } else { googleSignIn() }
+    }
+    @objc func googleSignIn() {
+        if cfg.googleClientId.isEmpty || cfg.googleClientSecret.isEmpty {
+            showSyncSettings(); return
+        }
+        ReminderSync.shared.signIn { [weak self] err in
+            if let err {
+                let a = NSAlert(); a.messageText = "Google 登录失败"; a.informativeText = err
+                NSApp.activate(ignoringOtherApps: true); a.runModal()
+            } else {
+                cfg.syncGoogle = true; self?.saveConfig()
+                ReminderSync.shared.syncNow()
+            }
+        }
+    }
+    @objc func googleSignOut() { ReminderSync.shared.signOut(); cfg.syncGoogle = false; saveConfig() }
+    @objc func showSyncSettings() {
+        let r = SyncSettingsDialog().run()
+        guard r > 0 else { return }
+        saveConfig()
+        ReminderSync.shared.reschedule()
+        if r == 2 {
+            if cfg.googleClientId.isEmpty || cfg.googleClientSecret.isEmpty {
+                let a = NSAlert(); a.messageText = "请先填写 Google OAuth 客户端 ID 和密钥"; a.runModal(); return
+            }
+            googleSignIn()
+        } else {
+            ReminderSync.shared.syncNow()
+        }
     }
 
     @objc func showSettings() {
