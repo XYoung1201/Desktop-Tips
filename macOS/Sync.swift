@@ -232,7 +232,8 @@ func scanSyncBuckets(_ lines: [String], defaultList: String) -> [SyncBucket] {
 func applyLocalOps(_ lines: [String], _ ops: [SyncLocalOp]) -> [String] {
     func fill(_ L: inout LineInfo, _ v: SyncValues) {
         L.text = syncCleanText(v.title); L.ok = v.done
-        if v.due > 0 { L.hasDue = true; L.due = v.due } else { L.hasDue = false; L.repeatSec = 0 }
+        if v.due > 0 { L.hasDue = true; L.due = v.due; L.paused = false }
+        else if !L.paused { L.hasDue = false; L.repeatSec = 0; L.cd = false }
     }
     var updates: [Int: SyncValues] = [:], deletes = Set<Int>(), adds: [Int: [String]] = [:]
     for op in ops {
