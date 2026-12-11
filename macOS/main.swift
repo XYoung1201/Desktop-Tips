@@ -4,7 +4,8 @@
 // TODO.txt 行首：# 大标题 / > 次要说明 / ## 分组（### 子分组 …）/ ! 独立倒计时 / - 或 * 或直接文字 = 待办；
 //   单独一行 ## 结束所有分组，单独一行 ### 结束二级及更深的分组。
 // 行尾标记（顺序任意）：_OK 已完成、_HIDE 隐藏、_FOLD 折叠分组、_SHOW 分组折叠/隐藏时仍显示、
-//   @YYYY-MM-DD HH:MM:SS 截止时间、/30m 到点后按间隔重复（s/m/h/d）。
+//   @YYYY-MM-DD HH:MM:SS 截止时间、/30m 到点后按间隔重复（s/m/h/d）、
+//   _CD 按剩余时长设定的倒计时（可暂停）、_PAUSE=25m30s 倒计时已暂停及剩余时长。
 import Cocoa
 
 // MARK: - Paths & config
@@ -35,7 +36,7 @@ struct Config {
     var dueShowAbsolute = false  // 截止时间胶囊显示截止时刻（true）还是剩余时长（false）
     var dueInputMode = 1         // 倒计时对话框默认页：0 = 截止时间，1 = 剩余时长
     var sinkCompleted = false    // 勾选完成后是否把已完成项沉到段末（默认原位不动）
-    var pauseUntil = 0           // 暂停提醒：0 = 未暂停，-1 = 直到手动恢复，其余 = 暂停到该时刻（epoch 秒）
+    var completeAction = 0       // 勾选完成后：0 = 保留并划掉，1 = 完成特效后隐藏（_OK _HIDE），2 = 完成特效后删除
     // 提醒事项同步（见 Sync.swift）
     var syncApple = false        // 与苹果「提醒事项」同步
     var syncGoogle = false       // 与 Google Tasks 同步
@@ -82,7 +83,7 @@ struct Config {
             case "DueDisplay": c.dueShowAbsolute = n != 0
             case "DueInputMode": c.dueInputMode = n == 0 ? 0 : 1
             case "SinkCompleted": c.sinkCompleted = n != 0
-            case "PauseUntil": c.pauseUntil = n < -1 ? 0 : n
+            case "CompleteAction": c.completeAction = (0...2).contains(n) ? n : 0
             case "SyncApple": c.syncApple = n != 0
             case "SyncGoogle": c.syncGoogle = n != 0
             case "SyncList": if !val.isEmpty { c.syncList = val }
@@ -107,7 +108,7 @@ struct Config {
         out += "HoverHide: \(hoverHide ? 1 : 0)\nShowHidden: \(showHidden ? 1 : 0)\nSinkCompleted: \(sinkCompleted ? 1 : 0)\nOtherFolded: \(otherFolded ? 1 : 0)\nTimerFolded: \(timerFolded ? 1 : 0)\n"
         out += "DueDisplay: \(dueShowAbsolute ? 1 : 0)\nDueInputMode: \(dueInputMode)\n"
         out += "SurfaceLead: \(surfaceLead)\nSurfaceEvery: \(surfaceEvery)\nHoverHideDelay: \(hoverHideDelay)\n"
-        out += "PauseUntil: \(pauseUntil)\n"
+        out += "CompleteAction: \(completeAction)\n"
         out += "SyncApple: \(syncApple ? 1 : 0)\nSyncGoogle: \(syncGoogle ? 1 : 0)\nSyncList: \(syncList)\n"
         out += "SyncEvery: \(syncEvery)\nGoogleClientId: \(googleClientId)\nGoogleClientSecret: \(googleClientSecret)\n"
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
@@ -117,11 +118,10 @@ struct Config {
 
 var cfg = Config.load()
 
-// 暂停提醒期间：不做定时轻浮现 / 临近截止浮现，到点也不弹提醒、不抖动；
-// 重复的截止时间 / 倒计时照常顺延（跳过暂停期间的那几次），不重复的截止时间恢复后再补一次提醒。
-// 定时暂停到期由 checkDeadlines 清掉 pauseUntil 并保存。
-var remindersPaused: Bool { cfg.pauseUntil == -1 || (cfg.pauseUntil > 0 && nowEpoch() < cfg.pauseUntil) }
-var pauseLabel: String { cfg.pauseUntil == -1 ? "提醒已暂停" : "提醒已暂停 · 至 " + formatDueShort(cfg.pauseUntil) }
+// 暂停按条目进行：倒计时（独立倒计时 `!`、带 _CD 或重复间隔的任务）可暂停，暂停时把剩余时长写成
+// 行尾的 `_PAUSE=25m30s`（去掉 @截止时间），继续时按剩余时长重新算截止时间；固定截止日期的任务只能清除截止时间。
+// 旧版的全局「暂停提醒」（配置键 PauseUntil）已移除。
+let completeActionLabels = ["保留在列表中（划掉）", "显示完成特效后隐藏（_HIDE）", "显示完成特效后删除"]
 
 // MARK: - TODO file
 
@@ -173,6 +173,9 @@ struct LineInfo {
     var hasDue = false
     var due = 0            // 截止时间（Unix 秒）
     var repeatSec = 0      // 重复间隔（秒）
+    var cd = false         // _CD：按「剩余时长」设定的倒计时（可暂停）；没有它的任务截止时间视为固定日期
+    var paused = false     // _PAUSE=…：倒计时已暂停（此时没有 @截止时间）
+    var pauseLeft = 0      // 暂停时的剩余秒数
 }
 
 let keyCDPrefix = "\u{1}C"      // 独立倒计时的键前缀
@@ -249,6 +252,41 @@ func stripRepeat(_ s: inout String) -> Int? {
     return n * mul
 }
 
+/// 时长写法「1d2h3m4s」（各段可省略）；结尾没有单位的数字按秒
+func formatSpanText(_ v: Int) -> String {
+    let v = max(1, v)
+    var out = ""
+    let d = v / 86400, h = (v % 86400) / 3600, m = (v % 3600) / 60, x = v % 60
+    if d > 0 { out += "\(d)d" }
+    if h > 0 { out += "\(h)h" }
+    if m > 0 { out += "\(m)m" }
+    if x > 0 { out += "\(x)s" }
+    return out
+}
+
+func parseSpanText(_ t: String) -> Int? {
+    guard !t.isEmpty else { return nil }
+    var total = 0, n = 0, digits = false
+    for c in t {
+        if let v = c.wholeNumberValue, c.isASCII { n = n * 10 + v; digits = true; if n > 100_000_000 { return nil }; continue }
+        let mul = c == "d" ? 86400 : c == "h" ? 3600 : c == "m" ? 60 : c == "s" ? 1 : 0
+        guard mul > 0, digits else { return nil }
+        total += n * mul; n = 0; digits = false
+    }
+    total += n
+    return total > 0 ? total : nil
+}
+
+/// 行尾「_PAUSE=25m30s」
+func stripPause(_ s: inout String) -> Int? {
+    s = trimRight(s)
+    let sp = s.lastIndex(where: { $0 == " " || $0 == "\t" })
+    let tok = sp.map { String(s[s.index(after: $0)...]) } ?? s
+    guard tok.hasPrefix("_PAUSE="), let v = parseSpanText(String(tok.dropFirst(7))) else { return nil }
+    s = sp.map { trimRight(String(s[..<$0])) } ?? ""
+    return v
+}
+
 func stripFlags(_ body: inout String, _ L: inout LineInfo, ok allowOk: Bool, due allowDue: Bool, fold allowFold: Bool) {
     var changed = true
     while changed {
@@ -257,7 +295,14 @@ func stripFlags(_ body: inout String, _ L: inout LineInfo, ok allowOk: Bool, due
         if stripSuffix(&body, "_HIDE") { L.hide = true; changed = true; continue }
         if allowOk, stripSuffix(&body, "_SHOW") { L.show = true; changed = true; continue }
         if allowFold, stripSuffix(&body, "_FOLD") { L.fold = true; changed = true; continue }
-        if allowDue, !L.hasDue {
+        if allowDue, stripSuffix(&body, "_CD") { L.cd = true; changed = true; continue }
+        if allowDue, !L.paused, !L.hasDue, let left = stripPause(&body) {
+            L.paused = true; L.cd = true; L.pauseLeft = left; changed = true; continue
+        }
+        if allowDue, L.paused, L.repeatSec == 0, let rep = stripRepeat(&body) {   // 暂停中的重复间隔：「/30m _PAUSE=…」
+            L.repeatSec = rep; changed = true; continue
+        }
+        if allowDue, !L.hasDue, !L.paused {
             var tmp = body
             let rep = stripRepeat(&tmp)
             if let d = stripDue(&tmp) {
@@ -299,7 +344,7 @@ func parseLine(_ raw: String) -> LineInfo {
         var C = LineInfo()
         var body = trimmed(String(t.dropFirst()))
         stripFlags(&body, &C, ok: true, due: true, fold: false)
-        if C.hasDue {
+        if C.hasDue || C.paused {
             C.kind = .countdown; C.lead = indent + "! "; C.text = trimmed(body)
             return C
         }
@@ -332,8 +377,15 @@ func formatLine(_ L: LineInfo) -> String {
     default: break
     }
     var marker = false
-    if L.hasDue { s += " @" + formatDueText(L.due); marker = true }
-    if L.hasDue && L.repeatSec > 0 { s += " /" + formatRepeatText(L.repeatSec) }
+    if L.paused {
+        if L.repeatSec > 0 { s += " /" + formatRepeatText(L.repeatSec) }
+        s += " _PAUSE=" + formatSpanText(L.pauseLeft)
+        marker = true
+    } else {
+        if L.hasDue { s += " @" + formatDueText(L.due); marker = true }
+        if L.hasDue && L.repeatSec > 0 { s += " /" + formatRepeatText(L.repeatSec) }
+        if L.hasDue && L.cd && L.kind == .todo { s += " _CD" }
+    }
     if L.hide { s += " _HIDE"; marker = true }
     if L.show { s += " _SHOW"; marker = true }
     if L.ok { s += marker ? " _OK" : "_OK" }
@@ -585,7 +637,7 @@ func migrateLegacyCountdowns() {
         guard let idx = findItemLine(lines, -1, t.key) else { continue }
         var L = parseLine(lines[idx])
         guard L.kind == .todo, !L.hasDue, !L.ok else { continue }
-        L.hasDue = true; L.due = now + max(0, t.duration - t.elapsed); L.repeatSec = 0
+        L.hasDue = true; L.due = now + max(0, t.duration - t.elapsed); L.repeatSec = 0; L.cd = true
         lines[idx] = formatLine(L); changed = true
         noteDueSet(t.key, L.due)
     }
@@ -594,14 +646,74 @@ func migrateLegacyCountdowns() {
     saveTaskTimers()
 }
 
-func setItemDue(_ hint: Int, _ key: String, _ due: Int, keepRepeat: Bool = true, repeatSec: Int = 0) {
+/// cd：nil = 保留原来的「倒计时 / 固定日期」属性
+func setItemDue(_ hint: Int, _ key: String, _ due: Int, keepRepeat: Bool = true, repeatSec: Int = 0, cd: Bool? = nil) {
     let ok = editItemLine(hint, key) { L in
         guard L.kind == .todo || L.kind == .countdown else { return true }
-        L.hasDue = true; L.due = due
+        L.hasDue = true; L.due = due; L.paused = false
         if !keepRepeat { L.repeatSec = repeatSec }
+        if let cd = cd { L.cd = cd }
         return true
     }
     if ok { noteDueSet(key, due) }
+}
+
+/// 能否暂停：独立倒计时，或按剩余时长设定（_CD）/ 带重复间隔的任务；固定截止日期的任务不能暂停
+func isPausableCountdown(_ L: LineInfo) -> Bool {
+    guard !L.ok, L.hasDue, !L.paused else { return false }
+    let live = L.due > nowEpoch() || L.repeatSec > 0
+    if L.kind == .countdown { return live }
+    return L.kind == .todo && (L.cd || L.repeatSec > 0) && live
+}
+
+/// 暂停时记下整段倒计时的总长（deadlines 文件里 due = 0 的记录，setAt 存总长），继续后进度环接着走
+func pausedTotal(_ key: String) -> Int { dueMetaIndex(key, 0).map { dueMeta[$0].setAt } ?? 0 }
+
+func pauseItemCountdown(_ hint: Int, _ key: String) {
+    let now = nowEpoch()
+    var total = 0
+    let ok = editItemLine(hint, key) { L in
+        guard isPausableCountdown(L) else { return true }
+        var due = L.due
+        if due <= now && L.repeatSec > 0 { while due <= now { due += L.repeatSec } }
+        let setAt = dueSetAt(key, L.due)
+        total = (setAt > 0 && L.due > setAt) ? L.due - setAt : L.repeatSec
+        L.pauseLeft = max(1, due - now); L.paused = true; L.cd = true; L.hasDue = false
+        return true
+    }
+    if ok && total > 0 {
+        if let i = dueMetaIndex(key, 0) { dueMeta[i].setAt = total; dueMeta[i].fired = false }
+        else { dueMeta.append(DueMeta(due: 0, setAt: total, fired: false, key: key)) }
+        saveDueMeta()
+    }
+}
+
+/// 继续：按暂停时的剩余时长重新算截止时间
+func resumeItemCountdown(_ hint: Int, _ key: String) {
+    let now = nowEpoch()
+    var due = 0
+    let ok = editItemLine(hint, key) { L in
+        guard L.paused else { return true }
+        due = now + max(1, L.pauseLeft)
+        L.paused = false; L.hasDue = true; L.due = due; L.cd = true
+        return true
+    }
+    guard ok, due > 0 else { return }
+    let total = pausedTotal(key)
+    noteDueSet(key, due)
+    if total > due - now, let i = dueMetaIndex(key, due) { dueMeta[i].setAt = due - total; saveDueMeta() }
+}
+
+/// 勾选完成：按「勾选完成后」设置保留（划掉）、隐藏（_OK _HIDE）或删除该行
+func completeTodo(key: String, hint: Int) -> Bool {
+    switch cfg.completeAction {
+    case 2: return editItemLine(hint, key) { L in L.kind != .todo }
+    case 1: return editItemLine(hint, key) { L in
+        if L.kind == .todo { L.ok = true; L.hide = true; L.show = false }
+        return true
+    }
+    default: return toggleTodo(key: key, hint: hint)
+    }
 }
 
 /// 在 base 上加 months 个自然月（月末自动收拢）
@@ -756,6 +868,8 @@ struct Row {
     var synthetic = false        // 程序生成的「计时」/「其他」标题（不对应文件中的行；折叠状态存配置）
     var hasDue = false
     var due = 0
+    var paused = false           // 倒计时已暂停（_PAUSE）
+    var pauseLeft = 0
     // 分组
     var folded = false
     var openCount = 0
@@ -765,6 +879,7 @@ struct Row {
     var pill = false
     var pillDue = false
     var pillRunning = true
+    var pillPaused = false       // 暂停中的倒计时：点击胶囊继续
     var pillExpired = false
     var pillFrac = 0.0
     var pillTone = 0             // 0 常态 / 1 快到点 / 2 已到点 / 3 正计时
@@ -895,11 +1010,13 @@ final class CardView: NSView {
             case .countdown:
                 r.type = .countdown
                 r.text = processPlaceholders(trimmed(L.text)); if r.text.isEmpty { r.text = "倒计时" }
-                r.key = itemKey(L); r.done = L.ok; r.hasDue = true; r.due = L.due
+                r.key = itemKey(L); r.done = L.ok; r.hasDue = L.hasDue; r.due = L.due
+                r.paused = L.paused; r.pauseLeft = L.pauseLeft
             default:
                 r.type = .todo
                 r.text = processPlaceholders(L.text)
                 r.key = itemKey(L); r.done = L.ok; r.hasDue = L.hasDue; r.due = L.due
+                r.paused = L.paused; r.pauseLeft = L.pauseLeft
             }
             rs.append(r)
         }
@@ -945,12 +1062,6 @@ final class CardView: NSView {
                 for (n, ix) in slots.enumerated() { rs[ix] = sorted[n] }
             }
         }
-        if ok && remindersPaused {   // 暂停提醒时在卡片底部用灰字标出
-            var r = Row(type: .meta)
-            r.text = pauseLabel
-            r.seg = 1 << 20
-            rs.append(r)
-        }
         return rs
     }
 
@@ -994,6 +1105,12 @@ final class CardView: NSView {
                     || (cfg.displayMode == 2 && rem <= cfg.surfaceLead * 60)) ? 1 : 0)
                 rs[i].pillLabel = dueLabel(rs[i].due)
                 hasDuePill = true
+            } else if rs[i].paused && !rs[i].done {   // 暂停中的倒计时：剩余时长 + 暂停符号，进度环停在暂停处
+                let total = pausedTotal(rs[i].key)
+                rs[i].pill = true; rs[i].pillDue = true; rs[i].pillRunning = false; rs[i].pillPaused = true
+                rs[i].pillFrac = total > 0 ? clamp01(Double(rs[i].pauseLeft) / Double(total)) : 1
+                rs[i].pillTone = 0
+                rs[i].pillLabel = formatRemain(rs[i].pauseLeft)
             } else if rs[i].type == .todo, let t = timer(for: rs[i].key) {
                 rs[i].pill = true; rs[i].pillDue = false; rs[i].pillRunning = t.running
                 rs[i].pillFrac = Double(t.elapsed % 60) / 60
@@ -1358,7 +1475,7 @@ final class CardView: NSView {
                 let lc = (r.pillExpired && !r.done) ? rgb(255, 160, 150, fade) : tc.withAlphaComponent(0.88 * fade)
                 let ls = NSAttributedString(string: r.pillLabel, attributes: attrs(timerFont, color: lc))
                 ls.draw(at: NSPoint(x: rcx + ringD / 2 + pillInnerGap, y: py + (pillH - ls.size().height) / 2))
-                pillRects.append(HitRect(rect: pill, source: r.source, key: r.key, done: r.done, kind: r.pillDue ? 1 : 0))
+                pillRects.append(HitRect(rect: pill, source: r.source, key: r.key, done: r.done, kind: r.pillPaused ? 2 : (r.pillDue ? 1 : 0)))
             }
         }
         ui.lastRowY = rowY
@@ -1368,7 +1485,8 @@ final class CardView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         if let b = bannerButtons.first(where: { $0.rect.contains(p) }) { controller?.bannerAction(b.action); return }
         if let h = pillRects.first(where: { $0.rect.contains(p) }) {
-            if h.kind == 1 { cfg.dueShowAbsolute.toggle(); controller?.saveConfig() }   // 截止时间：切换「剩余 / 截止时刻」
+            if h.kind == 2 { resumeItemCountdown(h.source, h.key) }                      // 暂停中的倒计时：继续
+            else if h.kind == 1 { cfg.dueShowAbsolute.toggle(); controller?.saveConfig() }   // 截止时间：切换「剩余 / 截止时刻」
             else { toggleTaskTimerPause(h.key) }                                         // 正计时：暂停 / 继续
             controller?.refresh(force: true); return
         }
@@ -1940,11 +2058,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         let now = nowEpoch()
         if lastGlance == 0 { lastGlance = now }   // 启动后先等一个完整间隔
-        if remindersPaused {                       // 暂停提醒：不浮现
-            lastGlance = now
-            if peekActive && !menuTracking { peekActive = false; peekGlance = false; applyMode() }
-            return
-        }
         let busy = userIsBusy
         let upcoming = nextOpenDue > 0 && nextOpenDue - now <= cfg.surfaceLead * 60
         var glance = false
@@ -2057,14 +2170,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 for mins in [5, 10, 15, 25, 30, 45, 60, 90] {
                     add(quick, mins % 60 == 0 ? "\(mins / 60) 小时后" : "\(mins) 分钟后", #selector(itemQuick(_:)), mins * 60)
                 }
-                // ① 时间：截止时间 / 倒计时
+                // ① 时间：截止时间 / 倒计时；倒计时可单独暂停 / 继续，固定日期只能清除
+                let pauseTitle = L.paused ? "继续倒计时（剩 \(formatRemain(L.pauseLeft))）" : (isPausableCountdown(L) ? "暂停倒计时" : "")
                 if isCd {
                     add(m, "修改倒计时…", #selector(itemSetDue))
                     submenu(m, "快速设定", quick)
+                    if !pauseTitle.isEmpty { add(m, pauseTitle, #selector(itemPauseCountdown)) }
                 } else {
-                    add(m, L.hasDue ? "修改截止时间…" : "设置截止时间…", #selector(itemSetDue))
+                    let anyDue = L.hasDue || L.paused
+                    let isCountdown = anyDue && (L.cd || L.repeatSec > 0 || L.paused)
+                    add(m, !anyDue ? "设置截止时间…" : (isCountdown ? "修改倒计时…" : "修改截止时间…"), #selector(itemSetDue))
                     submenu(m, "快速倒计时", quick)
-                    if L.hasDue { add(m, "清除截止时间", #selector(itemClearDue)) }
+                    if !pauseTitle.isEmpty { add(m, pauseTitle, #selector(itemPauseCountdown)) }
+                    if anyDue { add(m, isCountdown ? "取消倒计时" : "取消截止日期", #selector(itemClearDue)) }
                     // ② 正计时：未开始时一项，开始后收进子菜单
                     if let t = timer(for: row.key) {
                         let sw = NSMenu()
@@ -2089,15 +2207,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         // ── 常用：新建 / 提醒控制
         add(m, "新建倒计时…", #selector(newCountdown))
         if ui.alertActive { add(m, "停止提醒", #selector(stopAlertAction)) }
-        if remindersPaused {
-            add(m, cfg.pauseUntil == -1 ? "恢复提醒（已暂停）" : "恢复提醒（暂停至 \(formatDueShort(cfg.pauseUntil))）", #selector(resumeReminders))
-        } else {
-            let pause = NSMenu()
-            for (t, v) in [("30 分钟", 30), ("1 小时", 60), ("2 小时", 120), ("到今天结束", -2), ("直到手动恢复", -1)] {
-                add(pause, t, #selector(pauseReminders(_:)), v)
-            }
-            submenu(m, "暂停提醒", pause)
-        }
         // ── TODO 文件
         m.addItem(.separator())
         add(m, "编辑 TODO", #selector(editTodoAction))
@@ -2133,7 +2242,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         mode.addItem(.separator())
         add(mode, "显示隐藏的条目", #selector(toggleShowHidden), checked: cfg.showHidden)
-        add(mode, "已完成项沉底", #selector(toggleSink), checked: cfg.sinkCompleted)
+        add(mode, "已完成项沉底", #selector(toggleSink), checked: cfg.sinkCompleted, enabled: cfg.completeAction == 0)
+        let done = NSMenu()
+        for (i, t) in completeActionLabels.enumerated() { add(done, t, #selector(setCompleteAction(_:)), i, checked: cfg.completeAction == i) }
+        submenu(mode, "勾选完成后", done)
         submenu(m, "显示", mode)
         add(m, "外观设置…", #selector(showSettings))
         let rs = ReminderSync.shared
@@ -2206,28 +2318,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         updatePeek()
     }
     @objc func setSurfaceLead(_ s: NSMenuItem) { cfg.surfaceLead = s.tag; saveConfig(); updatePeek(); refresh(force: true) }
-    /// 暂停提醒：tag = 分钟数；-2 = 到今天结束，-1 = 直到手动恢复
-    @objc func pauseReminders(_ s: NSMenuItem) {
-        let now = nowEpoch()
-        switch s.tag {
-        case -1: cfg.pauseUntil = -1
-        case -2:
-            let cal = Calendar.current
-            let start = cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(now)))
-            cfg.pauseUntil = Int((cal.date(byAdding: .day, value: 1, to: start) ?? Date()).timeIntervalSince1970)
-        default: cfg.pauseUntil = now + s.tag * 60
-        }
-        saveConfig()
-        if ui.alertActive { stopAlert() }   // 正在提醒的也一并停下
-        if peekActive { peekActive = false; peekGlance = false; applyMode() }
-        refresh(force: true)
-    }
-    @objc func resumeReminders() {
-        cfg.pauseUntil = 0; lastGlance = nowEpoch()
-        saveConfig()
-        refresh(force: true)
-        checkDeadlines()   // 暂停期间到点的不重复提醒，现在补上
-    }
+    @objc func setCompleteAction(_ s: NSMenuItem) { cfg.completeAction = s.tag; saveConfig(); refresh(force: true) }
     @objc func setSurfaceEvery(_ s: NSMenuItem) { cfg.surfaceEvery = s.tag; lastGlance = nowEpoch(); saveConfig() }
     @objc func toggleHoverHide() { cfg.hoverHide.toggle(); updateHoverHide(); saveConfig() }
     @objc func setHoverDelay(_ s: NSMenuItem) { cfg.hoverHideDelay = s.tag; hoverStart = nil; saveConfig() }
@@ -2276,13 +2367,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func stopAlertIfFor(_ key: String) { if ui.alertActive && ui.alertTaskKey == key { stopAlert() } }
 
     @objc func itemQuick(_ s: NSMenuItem) {
-        setItemDue(menuHint, menuTaskKey, nowEpoch() + s.tag)
+        setItemDue(menuHint, menuTaskKey, nowEpoch() + s.tag, cd: true)
         stopAlertIfFor(menuTaskKey); refresh(force: true)
+    }
+    /// 暂停 / 继续该项的倒计时（_PAUSE=剩余时长）
+    @objc func itemPauseCountdown() {
+        guard let lines = readTodoLines(), let idx = findItemLine(lines, menuHint, menuTaskKey) else { return }
+        if parseLine(lines[idx]).paused { resumeItemCountdown(idx, menuTaskKey) }
+        else { pauseItemCountdown(idx, menuTaskKey); stopAlertIfFor(menuTaskKey) }
+        refresh(force: true)
     }
     @objc func itemClearDue() {
         editItemLine(menuHint, menuTaskKey) { L in
             if L.kind == .countdown { return false }   // 独立倒计时没有截止时间就没有意义：直接删除
-            L.hasDue = false; L.repeatSec = 0; return true
+            L.hasDue = false; L.repeatSec = 0; L.cd = false; L.paused = false; return true
         }
         stopAlertIfFor(menuTaskKey); refresh(force: true)
     }
@@ -2305,7 +2403,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let dlg = DueDialog(heading: isCd ? "修改倒计时" : (L.hasDue ? "修改截止时间" : "设置截止时间"),
                             sub: isCd ? "" : processPlaceholders(trimmed(L.text)),
                             askName: isCd, name: L.text,
-                            due: (L.hasDue && L.due > now) ? L.due : now + 25 * 60,
+                            due: L.paused ? now + L.pauseLeft : ((L.hasDue && L.due > now) ? L.due : now + 25 * 60),
                             repeatSec: L.repeatSec, repeatChecked: L.repeatSec > 0, mode: cfg.dueInputMode)
         guard let r = dlg.run() else { return }
         cfg.dueInputMode = dlg.mode
@@ -2313,7 +2411,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let ok = editItemLine(idx, key) { E in
             guard E.kind == .todo || E.kind == .countdown else { return true }
             if E.kind == .countdown { E.text = r.name }
-            E.hasDue = true; E.due = r.due; E.repeatSec = r.repeatSec
+            E.hasDue = true; E.due = r.due; E.repeatSec = r.repeatSec; E.paused = false
+            E.cd = dlg.mode == 1   // 「剩余时长」页设定的是倒计时（可暂停）；「截止时间」页设定的是固定日期
             newKey = itemKey(E)
             return true
         }
@@ -2359,20 +2458,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             metaChanged = true
             return dueMeta.count - 1
         }
+        // 智能浮现 / 到点提醒统筹各标记：
+        //   _OK 已完成、_PAUSE 倒计时已暂停 → 不提醒；
+        //   _HIDE 隐藏（自身隐藏，或所在分组隐藏且自身没有 _SHOW）→ 不浮现、到点也不提醒（静默记为已提醒，重复项照常顺延）；
+        //   _FOLD 只是收起显示，照常提醒。
         var nextDue = 0, openItems = false
-        if cfg.pauseUntil > 0 && now >= cfg.pauseUntil {   // 定时暂停到期：自动恢复
-            cfg.pauseUntil = 0; lastGlance = now; saveConfig(); refresh(force: true)
-        }
-        let paused = remindersPaused
+        var groupHidden: [(level: Int, hidden: Bool)] = []
         for i in lines.indices {
             var L = parseLine(lines[i])
-            if (L.kind == .todo || L.kind == .countdown) && !L.ok && !L.hide { openItems = true }
-            guard (L.kind == .todo || L.kind == .countdown), L.hasDue else { continue }
+            if L.kind == .heading { groupHidden.removeAll(); continue }
+            if L.kind == .groupEnd || L.kind == .group {
+                while let last = groupHidden.last, last.level >= L.level { groupHidden.removeLast() }
+                if L.kind == .group { groupHidden.append((L.level, L.hide)) }
+                continue
+            }
+            guard L.kind == .todo || L.kind == .countdown else { continue }
+            let hidden = L.hide || (groupHidden.contains { $0.hidden } && !L.show)
             let key = itemKey(L)
+            if L.paused {   // 暂停中：保留暂停时记下的总长
+                if let pi = dueMetaIndex(key, 0) { dueMeta[pi].seen = true }
+                continue
+            }
+            if !L.ok && !hidden { openItems = true }
+            guard L.hasDue else { continue }
             let mi = meta(key, L.due)
-            if !L.ok && L.due > now && (nextDue == 0 || L.due < nextDue) { nextDue = L.due }
+            if !L.ok && !hidden && L.due > now && (nextDue == 0 || L.due < nextDue) { nextDue = L.due }
             if L.ok || dueMeta[mi].fired || now < L.due { continue }
-            if paused && L.repeatSec <= 0 { continue }   // 暂停中：不重复的到点提醒留到恢复后再弹
             dueMeta[mi].fired = true; metaChanged = true
             let name = processPlaceholders(trimmed(L.text))
             var f: (key: String, title: String, detail: String)
@@ -2387,7 +2498,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 dueMeta[mj].setAt = nd - L.repeatSec; dueMeta[mj].fired = false
                 f.detail += " · 下次 " + formatDueShort(nd)
             }
-            if paused { continue }                       // 暂停中：重复项静默顺延，不提醒
+            if hidden { continue }                       // 隐藏的条目：静默顺延 / 记为已提醒
             fires.append(f)
         }
         let before = dueMeta.count
@@ -2423,7 +2534,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         case .done where !key.isEmpty && !isCountdownKey(key):
             stopAlert()
             if let h = card.hitRects.first(where: { $0.key == key && !$0.done }) { beginToggle(h) }   // 播放完成动画
-            else if toggleTodo(key: key, hint: -1) { refresh(force: true) }
+            else if completeTodo(key: key, hint: -1) { refresh(force: true) }
             return
         case .snooze:
             if !key.isEmpty { setItemDue(-1, key, nowEpoch() + 300) }   // 截止时间改为 5 分钟后
@@ -2535,8 +2646,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         guard let key = ui.animKey else { return }
         let hint = ui.animHint
         ui.animKey = nil
-        snapshotRowsForSettle()
-        if toggleTodo(key: key, hint: hint) {
+        snapshotRowsForSettle()   // 开启「已完成项沉底」/ 完成后隐藏或删除时各行平滑滑到新位置
+        if completeTodo(key: key, hint: hint) {
             ui.justCompletedKey = key
             if let i = timerIndex(key) { pauseTaskTimer(at: i); taskTimers[i].fired = true; saveTaskTimers() }   // 完成即停表
             if ui.alertActive && ui.alertTaskKey == key { stopAlert() }

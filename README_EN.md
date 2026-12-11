@@ -106,6 +106,8 @@ The **start** of a line sets its role; **trailing markers** set its state (any o
 | `_SHOW` | (task/countdown) Stays visible even when its group is folded or hidden |
 | `@2026-12-31 18:00:00` | Deadline; a date alone means 23:59:59, minutes-only also works |
 | `/30m` | Repeat after firing (units `s` `m` `h` `d`); the deadline moves forward automatically |
+| `_CD` | (task) The deadline was set as a countdown (remaining time) and can be paused; task deadlines without it are fixed dates |
+| `_PAUSE=25m30s` | The countdown is paused, with the time left when it was paused (the line has no `@deadline` meanwhile); resuming recomputes the deadline from it |
 
 Example:
 
@@ -158,7 +160,11 @@ Countdowns from older versions are converted to deadlines on startup; the old al
 
 Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) are in the display-mode submenu. Expiry alerts bring the card to the front in every mode.
 
-**Pause reminders**: the right-click menu's “暂停提醒” pauses for 30 min / 1 h / 2 h / until end of today / until resumed. While paused there are no glances, no lead-time surfacing and no expiry alerts or shaking; repeating deadlines and countdowns still roll forward (the occurrences during the pause are skipped), and one-off deadlines that passed alert once after resuming. The card shows “提醒已暂停 · 至 …” at the bottom; it resumes automatically, or pick “恢复提醒” any time. The pause survives restarts.
+**Pausing a countdown**: right-click a countdown → “暂停倒计时” pauses just that item; every other reminder keeps running. The line gets `_PAUSE=time-left` (e.g. `- Write report _PAUSE=25m30s`) instead of its `@deadline`, and its pill freezes with a pause symbol. “继续倒计时” (or a click on the pill) resumes it with the time that was left. Pausable items: standalone countdowns (`!` lines), tasks set from the “remaining time” page or a quick countdown (marked `_CD`), and repeating items. Tasks whose date was picked on the “deadline” page are **fixed dates**: they cannot be paused, only cleared (“取消截止日期”). The old global “pause reminders” is gone (`PauseUntil` in the config is ignored).
+
+**What smart surfacing looks at**: `_OK` (done) and `_PAUSE` (paused) items never surface or alert; `_HIDE` items (hidden themselves, or in a hidden group without `_SHOW`) do not surface and do not alert when due (repeats still roll forward); `_FOLD` only collapses the display and still alerts. Periodic glances only happen while some visible, open, unpaused item exists.
+
+**After checking an item**: “显示 → 勾选完成后” offers keep it in the list struck through (default) / play the completion effect then hide it (`_OK _HIDE`; “显示隐藏的条目” still shows it) / play the effect then delete the line.
 
 ## Interface and controls
 
@@ -166,7 +172,7 @@ Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) ar
 |---|---|
 | Click the circle before a todo | Toggle done (`_OK`) |
 | Click a group header | Fold / unfold |
-| Click a timer pill | Deadline: toggle remaining/deadline; stopwatch: pause/resume |
+| Click a timer pill | Deadline: toggle remaining/deadline; paused countdown: resume; stopwatch: pause/resume |
 | Drag the card | Move it; position is saved |
 | Double-click the card | Edit the TODO file (macOS: built-in editor window, ⌘S to save; "用默认应用打开" still opens it in another app) |
 | Right-click | Menu; on a row, row-specific actions appear first |
@@ -221,7 +227,7 @@ The config file is `key: value` per line, written automatically; manual edits ta
 | `DisplayMode` | `0` desktop, `1` always on top, `2` smart surfacing | `2` for new installs; existing configs keep theirs |
 | `SurfaceLead` | Smart surfacing: minutes before a deadline to surface | `10` |
 | `SurfaceEvery` | Smart surfacing: glance interval in minutes, `0` off | `45` |
-| `PauseUntil` | Pause reminders: `0` not paused, `-1` until resumed, otherwise the Unix time it ends | `0` |
+| `CompleteAction` | After checking an item: `0` keep struck through, `1` hide (`_OK _HIDE`), `2` delete | `0` |
 | `HoverHide` | Hide on hover when always on top | `1` |
 | `HoverHideDelay` | How long the mouse must hover before hiding (ms), `0` = immediately | `1000` |
 | `ShowHidden` | Show `_HIDE` items faded | `0` |
