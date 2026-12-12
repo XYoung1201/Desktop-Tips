@@ -4,3 +4,4 @@
 
 # macOS build output
 macOS/build/
+__pycache__/
