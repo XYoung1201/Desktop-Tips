@@ -233,7 +233,10 @@ func applyLocalOps(_ lines: [String], _ ops: [SyncLocalOp]) -> [String] {
     func fill(_ L: inout LineInfo, _ v: SyncValues) {
         L.text = syncCleanText(v.title); L.ok = v.done
         if v.due > 0 { L.hasDue = true; L.due = v.due; L.paused = false }
-        else if !L.paused { L.hasDue = false; L.repeatSec = 0; L.cd = false }
+        else if !L.paused {
+            if L.hasDue { L.repeatSec = 0 }   // 远端清掉了截止日期：截止前的周期提醒随之取消；原本就没有日期的长期周期提醒保留
+            L.hasDue = false; L.cd = false
+        }
     }
     var updates: [Int: SyncValues] = [:], deletes = Set<Int>(), adds: [Int: [String]] = [:]
     for op in ops {

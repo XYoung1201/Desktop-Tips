@@ -165,7 +165,7 @@ static std::vector<TodoHitRect> g_pillHitRects;   // 计时胶囊（正计时：
 static std::vector<TodoHitRect> g_groupHitRects;  // 分组标题（单击折叠/展开）
 
 struct BannerButton { RECT rc; int action; };
-enum { BANNER_DONE = 1, BANNER_SNOOZE = 2, BANNER_DISMISS = 3, BANNER_RESTART = 4, BANNER_EDIT_DUE = 5 };
+enum { BANNER_DONE = 1, BANNER_SNOOZE = 2, BANNER_DISMISS = 3, BANNER_RESTART = 4, BANNER_EDIT_DUE = 5, BANNER_STOP_EVERY = 6 };
 static std::vector<BannerButton> g_bannerButtons;
 
 static bool g_countdownRepeatEnabled = false;   // 新建独立倒计时时「重复」的默认值（配置键 CountdownRepeat）
@@ -198,7 +198,7 @@ static std::wstring g_alertTitle;
 static std::wstring g_alertDetail;
 static std::wstring g_alertTaskKey;          // 触发提醒的条目键（任务或独立倒计时）
 // 提醒横幅上限时 20 秒的选项：倒计时「再计一轮」/ 截止日期「推迟」/ 周期提醒「继续提醒」
-enum { OFFER_NONE = 0, OFFER_RESTART = 1, OFFER_POSTPONE = 2, OFFER_KEEP = 3 };
+enum { OFFER_NONE = 0, OFFER_RESTART = 1, OFFER_POSTPONE = 2, OFFER_KEEP = 3, OFFER_CYCLE = 4 };   // OFFER_CYCLE：无截止日期的长期周期提醒
 static int g_alertOffer = OFFER_NONE;
 static long long g_alertRestartSpan = 0;     // 再计一轮 / 推迟的时长（秒）
 static long long g_alertRestartDue = 0;      // 到点的那个截止时间（推迟时以它为起点）
@@ -558,7 +558,8 @@ static bool WriteTodoFileLinesW(const std::vector<std::wstring>& lines)
 //  行首：# 大标题 / > 次要说明 / ## 分组（### 子分组，#### 再下一级…）/ ! 独立倒计时 /
 //        - 或 * 或直接文字 = 待办；单独一行 ## 结束所有分组，单独一行 ### 结束二级及更深的分组。
 //  行尾标记（顺序任意）：_OK 已完成、_HIDE 隐藏、_FOLD 折叠分组、_SHOW 分组折叠/隐藏时仍显示该条、
-//                        @YYYY-MM-DD HH:MM:SS 截止时间、_EVERY=30m 周期提醒：到点后按间隔重复（s/m/h/d；旧写法 /30m 仍可读）、
+//                        @YYYY-MM-DD HH:MM:SS 截止时间、_EVERY=30m 周期提醒：到点后按间隔重复（s/m/h/d；旧写法 /30m 仍可读）；
+//                        没有截止时间的待办写 _EVERY=… 表示长期周期提醒：从设定时刻起每隔该间隔提醒一次，直到完成或关闭、
 //                        _CD 按剩余时长设定的倒计时（可暂停）、_PAUSE=25m30s 倒计时已暂停及剩余时长、
 //                        _DATE 计时胶囊显示截止日期（默认显示剩余时间）。
 // ============================================================================
@@ -890,7 +891,8 @@ static std::wstring FormatLine(const LineInfo& L)
         marker = true;
     } else {
         if (L.hasDue) { s += L" @" + FormatDueText(L.due); marker = true; }
-        if (L.hasDue && L.repeat > 0) s += L" _EVERY=" + FormatRepeatText(L.repeat);
+        // 有截止时间：截止前的周期提醒 / 倒计时的一轮时长；没有截止时间的待办：长期周期提醒
+        if (L.repeat > 0 && (L.hasDue || L.kind == LK_TODO)) { s += L" _EVERY=" + FormatRepeatText(L.repeat); marker = true; }
         if (L.hasDue && L.cd && L.kind == LK_TODO) s += L" _CD";
     }
     if (L.showDate && (L.hasDue || L.paused)) { s += L" _DATE"; marker = true; }
@@ -1364,6 +1366,8 @@ static void RemoveTaskTimer(const std::wstring& key)
 //  截止时间的运行状态（不写进 TODO 文件的部分）
 //  C:\ProgramData\DesktopTip\deadlines，每行：due\tsetAt\tfired\t条目键
 //  setAt = 设定（或第一次看到）该截止时间的时刻，用于画进度环；fired = 是否已提醒过。
+//  due = 0：暂停中的倒计时，setAt 存整段总长；
+//  due = -1（DUE_CYCLE）：无截止日期的长期周期提醒，setAt 存周期锚点（设定或上一次提醒的时刻）。
 // ============================================================================
 struct DueMeta {
     long long due = 0;
@@ -1373,6 +1377,7 @@ struct DueMeta {
     std::wstring key;
 };
 static std::vector<DueMeta> g_dueMeta;
+static const long long DUE_CYCLE = -1;   // 长期周期提醒在 deadlines 文件里的记录
 static bool g_dueMetaLoaded = false;
 
 static std::wstring KeyForFile(const std::wstring& key)
@@ -1741,7 +1746,7 @@ static void StartCardAlert(HWND hwnd, const std::wstring& title, const std::wstr
     g_alertTitle = title;
     g_alertDetail = detail;
     g_alertTaskKey = taskKey;
-    g_alertOffer = (offer == OFFER_KEEP || span > 0) ? offer : OFFER_NONE;
+    g_alertOffer = (offer == OFFER_KEEP || offer == OFFER_CYCLE || span > 0) ? offer : OFFER_NONE;
     g_alertRestartSpan = span;
     g_alertRestartDue = due;
     g_alertStarted = steady_clock::now();
@@ -1854,12 +1859,13 @@ static void CheckDeadlines(HWND hwnd)
     bool metaChanged = false, fileChanged = false;
     struct Fire { std::wstring key, title, detail; int offer = OFFER_NONE; long long span = 0; long long due = 0; };
 
-    // 周期提醒发出后 20 秒内没点「继续提醒」：去掉该条目的 _EVERY，不再周期提醒
+    // 截止前的周期提醒发出后 20 秒内没点「继续提醒」：去掉该条目的 _EVERY，不再周期提醒
+    // （没有截止日期的长期周期提醒不走这条：它一直提醒，直到完成或在菜单里关闭）
     if (!g_pingKey.empty() && duration<double>(steady_clock::now() - g_pingAt).count() >= ALERT_RESTART_SEC) {
         int idx = FindItemLine(lines, -1, g_pingKey);
         if (idx >= 0) {
             LineInfo P = ParseLine(lines[(size_t)idx]);
-            if (P.repeat > 0) { P.repeat = 0; lines[(size_t)idx] = FormatLine(P); fileChanged = true; }
+            if (P.repeat > 0 && P.hasDue) { P.repeat = 0; lines[(size_t)idx] = FormatLine(P); fileChanged = true; }
         }
         g_pingKey.clear();
     }
@@ -1908,6 +1914,27 @@ static void CheckDeadlines(HWND hwnd)
             continue;
         }
         if (!L.ok && !hidden) openItems = true;
+        // 没有截止日期 + _EVERY：长期周期提醒。锚点（设定或上一次提醒的时刻）存在 deadlines 文件里，
+        // 重启后接着按原来的节奏提醒；程序关着时错过的提醒不补（只要错过超过 1 分钟就顺延到下一个周期点）。
+        if (!L.hasDue && L.kind == LK_TODO && L.repeat > 0 && !L.ok) {
+            size_t ci = meta(key, DUE_CYCLE);
+            long long anchor = g_dueMeta[ci].setAt;
+            if (anchor <= 0 || anchor > now) { anchor = now; g_dueMeta[ci].setAt = now; metaChanged = true; }
+            if (now - anchor >= L.repeat) {
+                long long k = (now - anchor) / L.repeat;
+                long long p = anchor + k * L.repeat;         // 最近一个已到的周期点
+                g_dueMeta[ci].setAt = p;
+                metaChanged = true;
+                if (now - p <= 60 && !hidden) {
+                    Fire f;
+                    f.key = key;
+                    f.title = L"周期提醒 · 每 " + FormatSpanHuman(L.repeat);
+                    f.detail = ProcessPlaceholdersW(TrimCopy(L.text));
+                    f.offer = OFFER_CYCLE;
+                    fires.push_back(f);
+                }
+            }
+        }
         if (!L.hasDue) continue;
         size_t mi = meta(key, L.due);
         bool fixedDate = (L.kind == LK_TODO && !L.cd);
@@ -1972,7 +1999,7 @@ static void CheckDeadlines(HWND hwnd)
 // 「再计一轮 / 推迟 / 继续提醒」按钮还剩几秒（0 = 已过期或不提供）
 static int AlertRestartLeft()
 {
-    if (!g_alertActive || g_alertOffer == OFFER_NONE || g_alertTaskKey.empty()) return 0;
+    if (!g_alertActive || g_alertOffer == OFFER_NONE || g_alertOffer == OFFER_CYCLE || g_alertTaskKey.empty()) return 0;
     if (g_alertOffer == OFFER_KEEP && g_pingKey != g_alertTaskKey) return 0;
     double el = duration<double>(steady_clock::now() - (g_alertOffer == OFFER_KEEP ? g_pingAt : g_alertStarted)).count();
     int left = (int)std::ceil((double)ALERT_RESTART_SEC - el);
@@ -1992,12 +2019,14 @@ static std::vector<std::pair<int, std::wstring>> BannerButtonSpec()
         v.push_back({ BANNER_RESTART, label + sec });
     }
     if (task && g_alertOffer == OFFER_POSTPONE) v.push_back({ BANNER_EDIT_DUE, L"改截止日期…" });
-    else if (g_alertOffer != OFFER_KEEP) v.push_back({ BANNER_SNOOZE, L"+5 分钟" });
+    else if (task && g_alertOffer == OFFER_CYCLE) v.push_back({ BANNER_STOP_EVERY, L"关闭周期提醒" });
+    else if (g_alertOffer != OFFER_KEEP && g_alertOffer != OFFER_CYCLE) v.push_back({ BANNER_SNOOZE, L"+5 分钟" });
     v.push_back({ BANNER_DISMISS, L"知道了" });
     return v;
 }
 
 static void PromptItemDue(HWND hwnd, int hint, const std::wstring& key);
+static bool SetItemEvery(int hint, const std::wstring& key, long long every);
 
 // 「知道了」：不重复的独立倒计时到点后从文件里移除；任务保留截止时间（显示为已超时）
 static void DismissDueItem(const std::wstring& key)
@@ -2045,6 +2074,8 @@ static void HandleBannerAction(HWND hwnd, int action)
         PromptItemDue(hwnd, -1, key);
         RenderTip(hwnd);
         return;
+    } else if (action == BANNER_STOP_EVERY && !key.empty()) {
+        SetItemEvery(-1, key, 0);                    // 长期周期提醒：关闭
     } else if (action == BANNER_SNOOZE && !key.empty()) {
         SetItemDue(-1, key, NowEpoch() + 5 * 60, -1);   // 截止时间改为 5 分钟后
     } else if (action == BANNER_DISMISS) {
@@ -2515,11 +2546,15 @@ static const int kEveryPresetCount = 6;
 static bool SetItemEvery(int hint, const std::wstring& key, long long every)
 {
     if (every <= 0 && g_pingKey == key) g_pingKey.clear();
-    return EditItemLine(hint, key, [&](LineInfo& L) {
+    bool undated = false;
+    bool ok = EditItemLine(hint, key, [&](LineInfo& L) {
         if (L.kind != LK_TODO) return true;
         L.repeat = every > 0 ? every : 0;
+        undated = !L.hasDue && !L.paused;
         return true;
     });
+    if (ok && undated && every > 0) NoteDueSet(key, DUE_CYCLE);   // 长期周期提醒：从现在起算第一个周期
+    return ok;
 }
 
 static void HandleItemCommand(HWND hwnd, int id)
@@ -2845,7 +2880,8 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
                     if (!pauseLabel.empty() || anyDue) AppendMenuW(hTime, MF_SEPARATOR, 0, NULL);
                     if (!pauseLabel.empty()) AppendMenuW(hTime, MF_STRING, ID_TASK_DUE_PAUSE, pauseLabel.c_str());
                     if (anyDue) AppendMenuW(hTime, MF_STRING, ID_TASK_DUE_CLEAR, isCountdown ? L"取消倒计时" : L"取消截止日期");
-                    if (L.hasDue && !isCountdown) {   // 固定截止日期：截止前的周期提醒
+                    if ((L.hasDue && !isCountdown) || !anyDue) {   // 固定截止日期：截止前的周期提醒；无截止日期：长期周期提醒
+                        if (!anyDue) AppendMenuW(hTime, MF_SEPARATOR, 0, NULL);
                         HMENU hEvery = CreatePopupMenu();
                         for (int i = 0; i < kEveryPresetCount; ++i) {
                             std::wstring t = L"每 " + FormatSpanHuman(kEveryPresets[i]);
@@ -4584,7 +4620,10 @@ static void FillSyncLine(LineInfo& L, const rsync::Values& v)
 {
     L.text = SyncCleanText(v.title); L.ok = v.done;
     if (v.due > 0) { L.hasDue = true; L.due = v.due; L.paused = false; }
-    else if (!L.paused) { L.hasDue = false; L.repeat = 0; L.cd = false; }
+    else if (!L.paused) {
+        if (L.hasDue) L.repeat = 0;   // 远端清掉了截止日期：截止前的周期提醒随之取消；原本就没有日期的长期周期提醒保留
+        L.hasDue = false; L.cd = false;
+    }
 }
 
 // OP_ADD 的 line 字段是插入位置
