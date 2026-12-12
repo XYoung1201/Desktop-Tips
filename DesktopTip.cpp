@@ -103,7 +103,10 @@ using namespace std::chrono;
 #define ID_GROUP_FOLD 117         // 折叠 / 展开分组
 #define ID_CD_DELETE 118          // 删除独立倒计时
 #define ID_ITEM_SHOW 119          // 折叠 / 隐藏分组时仍显示该任务（_SHOW）
-#define ID_ITEM_LAST 120
+#define ID_TASK_DUE_DISPLAY 121   // 该项显示「剩余时间」/「截止日期」（_DATE）
+#define ID_TASK_EVERY_FIRST 122   // 122..127 = 周期提醒间隔（_EVERY=）
+#define ID_TASK_EVERY_OFF 128     // 关闭周期提醒
+#define ID_ITEM_LAST 128
 
 #define TIMER_REFRESH 1
 #define TIMER_REMINDER_CHECK 2
@@ -157,7 +160,7 @@ static std::vector<TodoHitRect> g_pillHitRects;   // 计时胶囊（正计时：
 static std::vector<TodoHitRect> g_groupHitRects;  // 分组标题（单击折叠/展开）
 
 struct BannerButton { RECT rc; int action; };
-enum { BANNER_DONE = 1, BANNER_SNOOZE = 2, BANNER_DISMISS = 3 };
+enum { BANNER_DONE = 1, BANNER_SNOOZE = 2, BANNER_DISMISS = 3, BANNER_RESTART = 4, BANNER_EDIT_DUE = 5 };
 static std::vector<BannerButton> g_bannerButtons;
 
 static bool g_countdownRepeatEnabled = false;   // 新建独立倒计时时「重复」的默认值（配置键 CountdownRepeat）
@@ -166,7 +169,6 @@ static const wchar_t KEY_OTHER_GROUP[] = { 0x01, L'O', 0 }; // 「其他」标�
 static bool g_timerFolded = false;              // 「计时」分组是否折叠，配置键 TimerFolded
 static const wchar_t KEY_TIMER_GROUP[] = { 0x01, L'T', 0 }; // 「计时」标题的键
 static bool g_showHidden = false;               // 临时显示带 _HIDE 的条目（淡显），配置键 ShowHidden
-static bool g_dueShowAbsolute = false;          // 截止时间胶囊显示「剩余时长」(false) 还是「截止时刻」(true)，配置键 DueDisplay
 static int  g_dueInputMode = 1;                 // 倒计时对话框默认页：0 = 截止时间，1 = 剩余时长，配置键 DueInputMode
 static bool g_sinkCompleted = false;            // 勾选完成后是否把已完成项沉到段末，配置键 SinkCompleted（默认不移动）
 // 提醒事项同步（Google Tasks；苹果提醒事项只在 macOS 版）
@@ -186,6 +188,15 @@ static steady_clock::time_point g_alertStarted;
 static std::wstring g_alertTitle;
 static std::wstring g_alertDetail;
 static std::wstring g_alertTaskKey;          // 触发提醒的条目键（任务或独立倒计时）
+// 提醒横幅上限时 20 秒的选项：倒计时「再计一轮」/ 截止日期「推迟」/ 周期提醒「继续提醒」
+enum { OFFER_NONE = 0, OFFER_RESTART = 1, OFFER_POSTPONE = 2, OFFER_KEEP = 3 };
+static int g_alertOffer = OFFER_NONE;
+static long long g_alertRestartSpan = 0;     // 再计一轮 / 推迟的时长（秒）
+static long long g_alertRestartDue = 0;      // 到点的那个截止时间（推迟时以它为起点）
+static std::wstring g_pingKey;               // 刚发出周期提醒、等用户点「继续提醒」的条目；20 秒无响应就去掉它的 _EVERY
+static steady_clock::time_point g_pingAt;
+static std::unordered_map<std::wstring, long long> g_lastPing;   // 各条目最近一次周期提醒的时刻（避免同一时刻重复提醒）
+static const int ALERT_RESTART_SEC = 20;     // 「再计一轮」按钮只保留 20 秒，无人响应就不开始下一轮
 static std::vector<std::wstring> g_systemFonts;
 
 // ---- 每项任务的计时器（倒计时 / 正计时）----
@@ -537,8 +548,9 @@ static bool WriteTodoFileLinesW(const std::vector<std::wstring>& lines)
 //  行首：# 大标题 / > 次要说明 / ## 分组（### 子分组，#### 再下一级…）/ ! 独立倒计时 /
 //        - 或 * 或直接文字 = 待办；单独一行 ## 结束所有分组，单独一行 ### 结束二级及更深的分组。
 //  行尾标记（顺序任意）：_OK 已完成、_HIDE 隐藏、_FOLD 折叠分组、_SHOW 分组折叠/隐藏时仍显示该条、
-//                        @YYYY-MM-DD HH:MM:SS 截止时间、/30m 到点后按间隔重复（s/m/h/d）、
-//                        _CD 按剩余时长设定的倒计时（可暂停）、_PAUSE=25m30s 倒计时已暂停及剩余时长。
+//                        @YYYY-MM-DD HH:MM:SS 截止时间、_EVERY=30m 周期提醒：到点后按间隔重复（s/m/h/d；旧写法 /30m 仍可读）、
+//                        _CD 按剩余时长设定的倒计时（可暂停）、_PAUSE=25m30s 倒计时已暂停及剩余时长、
+//                        _DATE 计时胶囊显示截止日期（默认显示剩余时间）。
 // ============================================================================
 static std::wstring TrimCopy(const std::wstring& text);
 
@@ -555,6 +567,7 @@ struct LineInfo {
     bool cd = false;        // _CD：按「剩余时长」设定的倒计时（可暂停）；没有它的任务截止时间视为固定日期
     bool paused = false;    // _PAUSE=…：倒计时已暂停，pauseLeft 为暂停时的剩余秒数（此时没有 @截止时间）
     long long pauseLeft = 0;
+    bool showDate = false;  // _DATE：胶囊显示截止日期而不是剩余时间
 };
 
 static const wchar_t KEY_CD_PREFIX[] = { 0x01, L'C', 0 };   // 独立倒计时的键前缀
@@ -720,6 +733,23 @@ static bool ParseSpanText(const std::wstring& t, long long& out)
     return true;
 }
 
+static bool ParseSpanText(const std::wstring& t, long long& out);
+
+// 行尾「_EVERY=1h」：周期提醒的间隔（旧写法「@截止时间 /1h」仍可读，写回时统一改成 _EVERY=）
+static bool StripEverySuffix(std::wstring& s, long long& rep)
+{
+    TrimLineRight(s);
+    size_t sp = s.find_last_of(L" \t");
+    std::wstring tok = (sp == std::wstring::npos) ? s : s.substr(sp + 1);
+    if (tok.compare(0, 7, L"_EVERY=") != 0) return false;
+    long long v = 0;
+    if (!ParseSpanText(tok.substr(7), v)) return false;
+    rep = v;
+    s.erase(sp == std::wstring::npos ? 0 : sp);
+    TrimLineRight(s);
+    return true;
+}
+
 // 行尾「_PAUSE=25m30s」
 static bool StripPauseSuffix(std::wstring& s, long long& left)
 {
@@ -745,6 +775,11 @@ static void StripItemFlags(std::wstring& body, LineInfo& L, bool allowOk, bool a
         if (allowOk && StripSuffixToken(body, L"_SHOW")) { L.show = true; changed = true; continue; }
         if (allowFold && StripSuffixToken(body, L"_FOLD")) { L.fold = true; changed = true; continue; }
         if (allowDue && StripSuffixToken(body, L"_CD")) { L.cd = true; changed = true; continue; }
+        if (allowDue && StripSuffixToken(body, L"_DATE")) { L.showDate = true; changed = true; continue; }
+        if (allowDue && L.repeat == 0 && !L.hasDue) {
+            long long rep = 0;
+            if (StripEverySuffix(body, rep)) { L.repeat = rep; changed = true; continue; }
+        }
         if (allowDue && !L.paused && !L.hasDue && StripPauseSuffix(body, L.pauseLeft)) { L.paused = true; L.cd = true; changed = true; continue; }
         if (allowDue && L.paused && L.repeat == 0) {   // 暂停中的重复间隔：「/30m _PAUSE=…」
             long long rep = 0;
@@ -755,7 +790,7 @@ static void StripItemFlags(std::wstring& body, LineInfo& L, bool allowOk, bool a
             long long rep = 0, due = 0;
             bool hasRep = StripRepeatSuffix(tmp, rep);
             if (StripDueSuffix(tmp, due)) {
-                L.hasDue = true; L.due = due; L.repeat = hasRep ? rep : 0;
+                L.hasDue = true; L.due = due; if (hasRep) L.repeat = rep;
                 body = tmp;
                 changed = true;
                 continue;
@@ -840,14 +875,15 @@ static std::wstring FormatLine(const LineInfo& L)
     }
     bool marker = false;
     if (L.paused) {
-        if (L.repeat > 0) s += L" /" + FormatRepeatText(L.repeat);
+        if (L.repeat > 0) s += L" _EVERY=" + FormatRepeatText(L.repeat);
         s += L" _PAUSE=" + FormatSpanText(L.pauseLeft);
         marker = true;
     } else {
         if (L.hasDue) { s += L" @" + FormatDueText(L.due); marker = true; }
-        if (L.hasDue && L.repeat > 0) s += L" /" + FormatRepeatText(L.repeat);
+        if (L.hasDue && L.repeat > 0) s += L" _EVERY=" + FormatRepeatText(L.repeat);
         if (L.hasDue && L.cd && L.kind == LK_TODO) s += L" _CD";
     }
+    if (L.showDate && (L.hasDue || L.paused)) { s += L" _DATE"; marker = true; }
     if (L.hide) { s += L" _HIDE"; marker = true; }
     if (L.show) { s += L" _SHOW"; marker = true; }
     if (L.ok) s += marker ? L" _OK" : L"_OK";
@@ -1511,16 +1547,27 @@ static bool ClearItemDue(int hint, const std::wstring& key)
         L.repeat = 0;
         L.cd = false;
         L.paused = false;
+        L.showDate = false;
         return true;
     });
 }
 
-// 能否暂停：独立倒计时，或按剩余时长设定（_CD）/ 带重复间隔的任务；固定截止日期的任务不能暂停
+// 该项的计时胶囊在「剩余时间」（默认）和「截止日期」（_DATE）之间切换
+static bool ToggleItemDueDisplay(int hint, const std::wstring& key)
+{
+    return EditItemLine(hint, key, [&](LineInfo& L) {
+        if (L.kind != LK_TODO && L.kind != LK_COUNTDOWN) return false;
+        L.showDate = !L.showDate;
+        return true;
+    });
+}
+
+// 能否暂停：独立倒计时，或按剩余时长设定（_CD）的任务；固定截止日期的任务不能暂停
 static bool IsPausableCountdown(const LineInfo& L)
 {
     if (L.ok || !L.hasDue || L.paused) return false;
-    if (L.kind == LK_COUNTDOWN) return L.due > NowEpoch() || L.repeat > 0;
-    return L.kind == LK_TODO && (L.cd || L.repeat > 0) && (L.due > NowEpoch() || L.repeat > 0);
+    if (L.kind == LK_COUNTDOWN) return L.due > NowEpoch();
+    return L.kind == LK_TODO && L.cd && L.due > NowEpoch();
 }
 
 // 暂停时记下整段倒计时的总长（deadlines 文件里 due = 0 的记录，setAt 存总长），继续后进度环接着走
@@ -1678,11 +1725,15 @@ static void TickShake(HWND hwnd)
     SetWindowPos(hwnd, NULL, g_shakeBase.x + dx, g_shakeBase.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-static void StartCardAlert(HWND hwnd, const std::wstring& title, const std::wstring& detail, const std::wstring& taskKey)
+static void StartCardAlert(HWND hwnd, const std::wstring& title, const std::wstring& detail, const std::wstring& taskKey,
+                           int offer = OFFER_NONE, long long span = 0, long long due = 0)
 {
     g_alertTitle = title;
     g_alertDetail = detail;
     g_alertTaskKey = taskKey;
+    g_alertOffer = (offer == OFFER_KEEP || span > 0) ? offer : OFFER_NONE;
+    g_alertRestartSpan = span;
+    g_alertRestartDue = due;
     g_alertStarted = steady_clock::now();
     g_shakeTimes = 0;
     if (!g_alertActive) {
@@ -1704,6 +1755,7 @@ static void StopCardAlert(HWND hwnd)
     g_restoringAlert = true;
     g_alertActive = false;
     g_alertTaskKey.clear();
+    g_alertOffer = OFFER_NONE;
     g_bannerButtons.clear();
     ApplyDisplayMode(hwnd, g_displayMode);   // 恢复原来的层级（附着桌面 / 始终置顶），并重绘
     g_restoringAlert = false;
@@ -1764,6 +1816,23 @@ static void UpdatePeek(HWND hwnd)
     }
 }
 
+// 「1天」「2小时30分」「25分钟」：周期的简短写法（最多两段）
+static std::wstring FormatSpanHuman(long long s)
+{
+    if (s < 1) s = 1;
+    long long parts[4] = { s / 86400, (s % 86400) / 3600, (s % 3600) / 60, s % 60 };
+    const wchar_t* units[4] = { L"天", L"小时", L"分", L"秒" };
+    std::wstring out;
+    int n = 0;
+    for (int i = 0; i < 4 && n < 2; ++i) {
+        if (parts[i] == 0) { if (n > 0) break; continue; }
+        out += std::to_wstring(parts[i]) + units[i];
+        n++;
+    }
+    if (n == 1 && out.back() == L'分') out += L"钟";
+    return out;
+}
+
 // 每秒检查截止时间是否已到（任务与独立倒计时共用）
 static void CheckDeadlines(HWND hwnd)
 {
@@ -1773,7 +1842,17 @@ static void CheckDeadlines(HWND hwnd)
     long long now = NowEpoch();
     for (auto& m : g_dueMeta) m.seen = false;
     bool metaChanged = false, fileChanged = false;
-    struct Fire { std::wstring key, title, detail; };
+    struct Fire { std::wstring key, title, detail; int offer = OFFER_NONE; long long span = 0; long long due = 0; };
+
+    // 周期提醒发出后 20 秒内没点「继续提醒」：去掉该条目的 _EVERY，不再周期提醒
+    if (!g_pingKey.empty() && duration<double>(steady_clock::now() - g_pingAt).count() >= ALERT_RESTART_SEC) {
+        int idx = FindItemLine(lines, -1, g_pingKey);
+        if (idx >= 0) {
+            LineInfo P = ParseLine(lines[(size_t)idx]);
+            if (P.repeat > 0) { P.repeat = 0; lines[(size_t)idx] = FormatLine(P); fileChanged = true; }
+        }
+        g_pingKey.clear();
+    }
     std::vector<Fire> fires;
 
     auto meta = [&](const std::wstring& key, long long due) -> size_t {
@@ -1809,6 +1888,10 @@ static void CheckDeadlines(HWND hwnd)
         for (const auto& g : groupHidden) if (g.second) ancHidden = true;
         bool hidden = L.hide || (ancHidden && !L.show);
         std::wstring key = ItemKey(L);
+        if (L.repeat > 0 && lines[i].find(L"_EVERY=") == std::wstring::npos) {   // 旧写法「/1h」→「_EVERY=1h」
+            lines[i] = FormatLine(L);
+            fileChanged = true;
+        }
         if (L.paused) {   // 暂停中：保留暂停时记下的总长
             int pi = FindDueMeta(key, 0);
             if (pi >= 0) g_dueMeta[(size_t)pi].seen = true;
@@ -1817,7 +1900,23 @@ static void CheckDeadlines(HWND hwnd)
         if (!L.ok && !hidden) openItems = true;
         if (!L.hasDue) continue;
         size_t mi = meta(key, L.due);
+        bool fixedDate = (L.kind == LK_TODO && !L.cd);
         if (!L.ok && !hidden && L.due > now && (nextDue == 0 || L.due < nextDue)) nextDue = L.due;
+        // 截止日期 + _EVERY：截止前按周期提醒（提醒时刻 = 截止 − k × 间隔，且晚于设定时刻）；
+        // 每次提醒都要在 20 秒内点「继续提醒」，否则停止周期提醒。启动时错过超过 1 分钟的不补提醒。
+        if (fixedDate && L.repeat > 0 && !L.ok && !hidden && L.due > now) {
+            long long k = (L.due - now + L.repeat - 1) / L.repeat;
+            long long p = L.due - k * L.repeat;
+            if (p > g_dueMeta[mi].setAt && now - p <= 60 && g_lastPing[key] != p) {
+                g_lastPing[key] = p;
+                Fire f;
+                f.key = key;
+                f.title = L"周期提醒 · 每 " + FormatSpanHuman(L.repeat);
+                f.detail = ProcessPlaceholdersW(TrimCopy(L.text)) + L" · 截止 " + FormatDueShort(L.due);
+                f.offer = OFFER_KEEP;
+                fires.push_back(f);
+            }
+        }
         if (L.ok || g_dueMeta[mi].fired || now < L.due) continue;
         g_dueMeta[mi].fired = true;
         metaChanged = true;
@@ -1832,18 +1931,17 @@ static void CheckDeadlines(HWND hwnd)
             f.title = L"截止时间到";
             f.detail = name;
         }
-        if (L.repeat > 0) {   // 重复：截止时间顺延到下一个未来时刻
-            long long nd = L.due;
-            while (nd <= now) nd += L.repeat;
-            L.due = nd;
-            lines[i] = FormatLine(L);
-            fileChanged = true;
-            size_t mj = meta(key, nd);
-            g_dueMeta[mj].setAt = nd - L.repeat;
-            g_dueMeta[mj].fired = false;
-            f.detail += L" · 下次 " + FormatDueShort(nd);
+        // 不再自动循环：到点时询问是否继续（20 秒内无人响应就不继续）
+        //   倒计时 → 「再计一轮」：时长 = _EVERY 间隔，或这一轮设定的总长；
+        //   固定截止日期 → 「推迟」：按这一轮设定的时长（设定时刻 → 截止）顺延，未知时按 1 天
+        {
+            long long setAt = g_dueMeta[mi].setAt;
+            long long round = (setAt > 0 && L.due > setAt) ? L.due - setAt : 0;
+            if (fixedDate) { f.offer = OFFER_POSTPONE; f.span = round >= 60 ? round : 86400; }
+            else { f.offer = OFFER_RESTART; f.span = L.repeat > 0 ? L.repeat : round; }
+            f.due = L.due;
         }
-        if (hidden) continue;                    // 隐藏的条目：静默顺延 / 记为已提醒
+        if (hidden) continue;                    // 隐藏的条目：静默记为已提醒
         fires.push_back(f);
     }
     size_t before = g_dueMeta.size();
@@ -1854,8 +1952,21 @@ static void CheckDeadlines(HWND hwnd)
     if (metaChanged) SaveDueMeta();
     g_nextOpenDue = nextDue;
     g_hasOpenItems = openItems;
-    for (const auto& f : fires) StartCardAlert(hwnd, f.title, f.detail, f.key);
+    for (const auto& f : fires) {
+        if (f.offer == OFFER_KEEP) { g_pingKey = f.key; g_pingAt = steady_clock::now(); }
+        StartCardAlert(hwnd, f.title, f.detail, f.key, f.offer, f.span, f.due);
+    }
     UpdatePeek(hwnd);
+}
+
+// 「再计一轮 / 推迟 / 继续提醒」按钮还剩几秒（0 = 已过期或不提供）
+static int AlertRestartLeft()
+{
+    if (!g_alertActive || g_alertOffer == OFFER_NONE || g_alertTaskKey.empty()) return 0;
+    if (g_alertOffer == OFFER_KEEP && g_pingKey != g_alertTaskKey) return 0;
+    double el = duration<double>(steady_clock::now() - (g_alertOffer == OFFER_KEEP ? g_pingAt : g_alertStarted)).count();
+    int left = (int)std::ceil((double)ALERT_RESTART_SEC - el);
+    return left > 0 ? left : 0;
 }
 
 static std::vector<std::pair<int, std::wstring>> BannerButtonSpec()
@@ -1863,10 +1974,20 @@ static std::vector<std::pair<int, std::wstring>> BannerButtonSpec()
     std::vector<std::pair<int, std::wstring>> v;
     bool task = !g_alertTaskKey.empty() && !IsCountdownKey(g_alertTaskKey);
     if (task) v.push_back({ BANNER_DONE, L"完成" });
-    v.push_back({ BANNER_SNOOZE, L"+5 分钟" });
+    if (int left = AlertRestartLeft()) {
+        wchar_t sec[16];
+        swprintf(sec, 16, L" · %02ds", left);
+        std::wstring label = g_alertOffer == OFFER_KEEP ? L"继续提醒"
+            : (g_alertOffer == OFFER_POSTPONE ? L"推迟 " : L"再计 ") + FormatSpanHuman(g_alertRestartSpan);
+        v.push_back({ BANNER_RESTART, label + sec });
+    }
+    if (task && g_alertOffer == OFFER_POSTPONE) v.push_back({ BANNER_EDIT_DUE, L"改截止日期…" });
+    else if (g_alertOffer != OFFER_KEEP) v.push_back({ BANNER_SNOOZE, L"+5 分钟" });
     v.push_back({ BANNER_DISMISS, L"知道了" });
     return v;
 }
+
+static void PromptItemDue(HWND hwnd, int hint, const std::wstring& key);
 
 // 「知道了」：不重复的独立倒计时到点后从文件里移除；任务保留截止时间（显示为已超时）
 static void DismissDueItem(const std::wstring& key)
@@ -1877,7 +1998,7 @@ static void DismissDueItem(const std::wstring& key)
     int idx = FindItemLine(lines, -1, key);
     if (idx < 0) return;
     LineInfo L = ParseLine(lines[(size_t)idx]);
-    if (L.kind == LK_COUNTDOWN && L.repeat == 0 && L.due <= NowEpoch()) {
+    if (L.kind == LK_COUNTDOWN && L.due <= NowEpoch()) {
         lines.erase(lines.begin() + idx);
         WriteTodoFileLinesW(lines);
     }
@@ -1898,7 +2019,23 @@ static void HandleBannerAction(HWND hwnd, int action)
         if (CompleteTodoByKey(-1, key)) RenderTip(hwnd);
         return;
     }
-    if (action == BANNER_SNOOZE && !key.empty()) {
+    if (action == BANNER_RESTART && !key.empty() && AlertRestartLeft() > 0) {
+        long long now = NowEpoch(), span = g_alertRestartSpan;
+        if (g_alertOffer == OFFER_KEEP) {          // 周期提醒：继续，下一次照常提醒
+            g_pingKey.clear();
+        } else if (g_alertOffer == OFFER_POSTPONE) {   // 固定截止日期：按同样的时长把截止日期推迟到将来
+            long long nd = g_alertRestartDue > 0 ? g_alertRestartDue : now;
+            while (nd <= now) nd += span;
+            SetItemDue(-1, key, nd, -1);
+        } else {                                   // 倒计时：从现在起按同样的时长再计一轮
+            SetItemDue(-1, key, now + span, -1);
+        }
+    } else if (action == BANNER_EDIT_DUE && !key.empty()) {
+        StopCardAlert(hwnd);
+        PromptItemDue(hwnd, -1, key);
+        RenderTip(hwnd);
+        return;
+    } else if (action == BANNER_SNOOZE && !key.empty()) {
         SetItemDue(-1, key, NowEpoch() + 5 * 60, -1);   // 截止时间改为 5 分钟后
     } else if (action == BANNER_DISMISS) {
         DismissDueItem(key);
@@ -2076,6 +2213,10 @@ static long long DueDlgCurrent(DueDialogState* s)
     return s->mode == 0 ? PickerGet(s->picker) : RelGet(s, now);
 }
 
+// 到点后不再自动循环（倒计时会询问是否再计一轮），「重复」勾选框不再显示；
+// 原有的 _EVERY 间隔（截止前的周期提醒）编辑时原样保留，改用右键 ▸ 截止时间 ▸ 周期提醒 设置
+static bool DueDlgRepeatAllowed(DueDialogState*) { return false; }
+
 static void DueDlgPreview(DueDialogState* s)
 {
     long long now = NowEpoch();
@@ -2088,7 +2229,7 @@ static void DueDlgPreview(DueDialogState* s)
     } else {
         text = L"将于 " + FormatDueText(due) + L" 到点";
     }
-    if (due > now && SendMessageW(s->repeatBox, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+    if (due > now && DueDlgRepeatAllowed(s) && SendMessageW(s->repeatBox, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         long long rep = s->fixedRepeat > 0 ? s->fixedRepeat : due - now;
         text += L"，之后每隔 " + FormatRemain(rep) + L" 重复";
     }
@@ -2105,6 +2246,7 @@ static void DueDlgShowMode(DueDialogState* s)
     }
     SendMessageW(s->tabAbs, BM_SETCHECK, s->mode == 0 ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(s->tabRel, BM_SETCHECK, s->mode == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
+    ShowWindow(s->repeatBox, DueDlgRepeatAllowed(s) ? SW_SHOW : SW_HIDE);
 }
 
 static LRESULT CALLBACK DueDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -2214,8 +2356,8 @@ static LRESULT CALLBACK DueDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return 0;
             }
             s->due = due;
-            bool rep = SendMessageW(s->repeatBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            s->repeat = rep ? (s->fixedRepeat > 0 ? s->fixedRepeat : due - now) : 0;
+            bool rep = DueDlgRepeatAllowed(s) && SendMessageW(s->repeatBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            s->repeat = rep ? (s->fixedRepeat > 0 ? s->fixedRepeat : due - now) : s->fixedRepeat;
             if (s->askName) {
                 wchar_t buf[512] = { 0 };
                 GetWindowTextW(s->nameEdit, buf, 512);
@@ -2356,6 +2498,20 @@ static void PromptNewCountdown(HWND hwnd)
     confWrite();
 }
 
+static const long long kEveryPresets[] = { 15 * 60, 30 * 60, 3600, 2 * 3600, 4 * 3600, 86400 };
+static const int kEveryPresetCount = 6;
+
+// 设置 / 关闭截止前的周期提醒（_EVERY=）
+static bool SetItemEvery(int hint, const std::wstring& key, long long every)
+{
+    if (every <= 0 && g_pingKey == key) g_pingKey.clear();
+    return EditItemLine(hint, key, [&](LineInfo& L) {
+        if (L.kind != LK_TODO) return true;
+        L.repeat = every > 0 ? every : 0;
+        return true;
+    });
+}
+
 static void HandleItemCommand(HWND hwnd, int id)
 {
     std::wstring key = g_menuTaskKey;
@@ -2375,6 +2531,12 @@ static void HandleItemCommand(HWND hwnd, int id)
     } else if (id == ID_TASK_DUE_CLEAR) {
         ClearItemDue(hint, key);
         stopAlert = true;
+    } else if (id == ID_TASK_DUE_DISPLAY) {
+        ToggleItemDueDisplay(hint, key);
+    } else if (id >= ID_TASK_EVERY_FIRST && id < ID_TASK_EVERY_FIRST + kEveryPresetCount) {
+        SetItemEvery(hint, key, kEveryPresets[id - ID_TASK_EVERY_FIRST]);
+    } else if (id == ID_TASK_EVERY_OFF) {
+        SetItemEvery(hint, key, 0);
     } else if (id == ID_TASK_STOPWATCH) {
         StartTaskStopwatch(key);
     } else if (id == ID_TASK_PAUSE) {
@@ -2659,9 +2821,13 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
                         AppendMenuW(hTime, MF_SEPARATOR, 0, NULL);
                         AppendMenuW(hTime, MF_STRING, ID_TASK_DUE_PAUSE, pauseLabel.c_str());
                     }
+                    if (L.hasDue) {
+                        AppendMenuW(hTime, MF_SEPARATOR, 0, NULL);
+                        AppendMenuW(hTime, MF_STRING, ID_TASK_DUE_DISPLAY, L.showDate ? L"显示为剩余时间" : L"显示为截止日期");
+                    }
                 } else {
                     bool anyDue = L.hasDue || L.paused;
-                    bool isCountdown = anyDue && (L.cd || L.repeat > 0 || L.paused);
+                    bool isCountdown = anyDue && (L.cd || L.paused);
                     timeTitle = !anyDue ? L"截止时间" : (isCountdown ? (L.paused ? L"倒计时（已暂停）" : L"倒计时") : L"截止时间");
                     AppendMenuW(hTime, MF_STRING, ID_TASK_DUE_SET,
                         !anyDue ? L"设置截止时间…" : (isCountdown ? L"修改倒计时…" : L"修改截止时间…"));
@@ -2669,6 +2835,23 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
                     if (!pauseLabel.empty() || anyDue) AppendMenuW(hTime, MF_SEPARATOR, 0, NULL);
                     if (!pauseLabel.empty()) AppendMenuW(hTime, MF_STRING, ID_TASK_DUE_PAUSE, pauseLabel.c_str());
                     if (anyDue) AppendMenuW(hTime, MF_STRING, ID_TASK_DUE_CLEAR, isCountdown ? L"取消倒计时" : L"取消截止日期");
+                    if (L.hasDue && !isCountdown) {   // 固定截止日期：截止前的周期提醒
+                        HMENU hEvery = CreatePopupMenu();
+                        for (int i = 0; i < kEveryPresetCount; ++i) {
+                            std::wstring t = L"每 " + FormatSpanHuman(kEveryPresets[i]);
+                            AppendMenuW(hEvery, MF_STRING | (L.repeat == kEveryPresets[i] ? MF_CHECKED : 0), ID_TASK_EVERY_FIRST + i, t.c_str());
+                        }
+                        if (L.repeat > 0) {
+                            AppendMenuW(hEvery, MF_SEPARATOR, 0, NULL);
+                            AppendMenuW(hEvery, MF_STRING, ID_TASK_EVERY_OFF, L"关闭周期提醒");
+                        }
+                        std::wstring et = L.repeat > 0 ? L"周期提醒（每 " + FormatSpanHuman(L.repeat) + L"）" : L"周期提醒";
+                        AppendMenuW(hTime, MF_POPUP, (UINT_PTR)hEvery, et.c_str());
+                    }
+                    if (L.hasDue) {
+                        AppendMenuW(hTime, MF_SEPARATOR, 0, NULL);
+                        AppendMenuW(hTime, MF_STRING, ID_TASK_DUE_DISPLAY, L.showDate ? L"显示为剩余时间" : L"显示为截止日期");
+                    }
                 }
                 AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hTime, timeTitle);
                 // ② 正计时 ▸
@@ -2949,7 +3132,6 @@ void confWrite() {
     ofs << "CompleteAction: " << g_completeAction << std::endl;
     ofs << "ShowHidden: " << (g_showHidden ? 1 : 0) << std::endl;
     ofs << "SinkCompleted: " << (g_sinkCompleted ? 1 : 0) << std::endl;
-    ofs << "DueDisplay: " << (g_dueShowAbsolute ? 1 : 0) << std::endl;
     ofs << "DueInputMode: " << g_dueInputMode << std::endl;
     ofs << "SyncGoogle: " << (g_syncGoogle ? 1 : 0) << std::endl;
     ofs << "SyncList: " << WideToUtf8(g_syncList) << std::endl;
@@ -3011,6 +3193,7 @@ struct TipRow {
     long long due = 0;
     bool paused = false;   // 倒计时已暂停（_PAUSE）
     long long pauseLeft = 0;
+    bool showDate = false; // _DATE：胶囊显示截止日期
     // 分组
     bool folded = false;
     int openCount = 0;     // 折叠时：未完成的待办数量
@@ -3226,7 +3409,7 @@ void RenderTip(HWND hwnd)
                 r.key = ItemKey(L);
                 r.completed = L.ok;
                 r.hasDue = L.hasDue; r.due = L.due;
-                r.paused = L.paused; r.pauseLeft = L.pauseLeft;
+                r.paused = L.paused; r.pauseLeft = L.pauseLeft; r.showDate = L.showDate;
                 break;
             default:
                 r.type = RT_TODO;
@@ -3234,7 +3417,7 @@ void RenderTip(HWND hwnd)
                 r.key = ItemKey(L);
                 r.completed = L.ok;
                 r.hasDue = L.hasDue; r.due = L.due;
-                r.paused = L.paused; r.pauseLeft = L.pauseLeft;
+                r.paused = L.paused; r.pauseLeft = L.pauseLeft; r.showDate = L.showDate;
                 break;
             }
             rows.push_back(r);
@@ -3325,16 +3508,16 @@ void RenderTip(HWND hwnd)
     float pillGap = base * 0.75f;
     float pillColW = 0.0f;
     g_hasDuePill = false;
-    auto dueLabel = [&](long long due) -> std::wstring {
+    auto dueLabel = [&](long long due, bool showDate) -> std::wstring {
         long long rem = due - nowE;
-        if (g_dueShowAbsolute) return FormatDueShort(due);
+        if (showDate) return FormatDueShort(due);
         return rem > 0 ? FormatRemain(rem) : L"+" + FormatRemain(-rem);
     };
     for (auto& r : rows) {
         if (r.type == RT_GROUP && r.folded) {
             std::wstring s;
             if (r.openCount > 0) s = std::to_wstring(r.openCount) + L" 项";
-            if (r.nearestDue > 0) { s += (s.empty() ? L"" : L"  ·  ") + dueLabel(r.nearestDue); g_hasDuePill = true; }
+            if (r.nearestDue > 0) { s += (s.empty() ? L"" : L"  ·  ") + dueLabel(r.nearestDue, false); g_hasDuePill = true; }
             r.summary = s;
             continue;
         }
@@ -3348,7 +3531,7 @@ void RenderTip(HWND hwnd)
             r.pillFrac = rem <= 0 ? 1.0 : (total > 0 ? Clamp01((double)rem / (double)total) : 1.0);
             r.pillTone = rem <= 0 ? 2 : ((rem <= 60 || (total > 0 && rem * 5 <= total)
                 || (g_displayMode == 2 && rem <= (long long)g_surfaceLeadMin * 60)) ? 1 : 0);
-            r.pillLabel = dueLabel(r.due);
+            r.pillLabel = dueLabel(r.due, r.showDate);
             g_hasDuePill = true;
         } else if (r.paused && !r.completed) {   // 暂停中的倒计时：显示剩余时长 + 暂停符号，进度环停在暂停处
             long long total = PausedTotal(r.key);
@@ -3398,7 +3581,7 @@ void RenderTip(HWND hwnd)
         float textW = (std::max)(tb.Width, db.Width);
         float btnsW = 0.0f;
         for (const auto& b : btnSpec) {
-            float w = measure(b.second, fBtn).Width + btnPadX * 2;
+            float w = measure(DigitsTo8(b.second), fBtn).Width + btnPadX * 2;   // 秒数跳动时宽度不变
             btnW.push_back(w);
             btnsW += w;
         }
@@ -4825,9 +5008,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 if (!PtInRect(&h.rc, p)) continue;
                 if (h.kind == 2) {                                   // 暂停中的倒计时：继续
                     ResumeItemCountdown(h.sourceIndex, h.key);
-                } else if (h.kind == 1) {                            // 截止时间：在「剩余时长 / 截止时刻」之间切换
-                    g_dueShowAbsolute = !g_dueShowAbsolute;
-                    confWrite();
+                } else if (h.kind == 1) {                            // 截止时间：该项在「剩余时间 / 截止日期」之间切换
+                    ToggleItemDueDisplay(h.sourceIndex, h.key);
                 } else {                                             // 正计时：暂停 / 继续
                     ToggleTaskTimerPause(h.key);
                 }
@@ -5375,7 +5557,6 @@ void confCreate() {
         ofs << "SurfaceEvery: " << g_surfaceEveryMin << std::endl;
     ofs << "ShowHidden: " << (g_showHidden ? 1 : 0) << std::endl;
     ofs << "SinkCompleted: " << (g_sinkCompleted ? 1 : 0) << std::endl;
-    ofs << "DueDisplay: " << (g_dueShowAbsolute ? 1 : 0) << std::endl;
     ofs << "DueInputMode: " << g_dueInputMode << std::endl;
     ofs << "OtherFolded: " << (g_otherFolded ? 1 : 0) << std::endl;
     ofs << "TimerFolded: " << (g_timerFolded ? 1 : 0) << std::endl;
@@ -5470,9 +5651,7 @@ void readFromFile(int& x, int& y) {
         else if (line.find("SinkCompleted:") == 0) {
             g_sinkCompleted = (std::atoi(line.substr(line.find(":") + 1).c_str()) != 0);
         }
-        else if (line.find("DueDisplay:") == 0) {
-            g_dueShowAbsolute = (std::atoi(line.substr(line.find(":") + 1).c_str()) != 0);
-        }
+        // DueDisplay（旧的全局「剩余 / 截止时刻」开关）已改为每项的 _DATE 标记，忽略
         else if (line.find("DueInputMode:") == 0) {
             g_dueInputMode = (std::atoi(line.substr(line.find(":") + 1).c_str()) == 0) ? 0 : 1;
         }
