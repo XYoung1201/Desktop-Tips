@@ -5,7 +5,7 @@
   GET  /api/state[?rev=N] 当前 TODO 文本与版本号（N 与当前相同时只回 {rev, same:true}）
   GET  /api/events        全部变更事件（完成、新增、删除、改名、截止时间…）
   GET  /api/versions      版本列表；GET /api/version?rev=N 某个版本的全文
-  GET  /raw[?rev=N]        TODO 文件原文（纯文本），也可用 /raw.txt、/TODO.txt
+  GET  /raw[?rev=N]        TODO 文件原文（纯文本，公开），也可用 /raw.txt、/TODO.txt
   GET  /api/auth          校验令牌
   POST /api/sync          （需令牌）设备 / 网页提交：{base_rev, text|null, device, deadlines?}
                           服务器按 base_rev 做三方合并，返回 {rev, text}
@@ -253,9 +253,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/") and path not in ("/api/auth", "/api/key") and not self._can_view(q):
             return self._json({"error": "需要查看密钥"}, 403)
         if path in ("/raw", "/raw.txt", "/TODO.txt"):
-            # TODO 文件原文（纯文本，UTF-8），可加 ?rev=N 取历史版本；需要查看密钥
-            if not self._can_view(q):
-                return self._send(403, "需要查看密钥：在地址后加 ?key=…\n".encode("utf-8"), "text/plain; charset=utf-8")
+            # TODO 文件原文（纯文本，UTF-8），可加 ?rev=N 取历史版本；公开，不需要密钥
             try:
                 rev = int(q.get("rev", ["0"])[0] or 0)
             except ValueError:
