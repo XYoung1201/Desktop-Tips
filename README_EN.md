@@ -41,6 +41,7 @@ It keeps the few things that matter today, plus countdowns and date info, in fro
 - [Display modes and smart surfacing](#display-modes-and-smart-surfacing)
 - [Interface and controls](#interface-and-controls)
 - [Sync with Apple Reminders / Google Tasks](#sync-with-apple-reminders--google-tasks)
+- [Web dashboard](#web-dashboard)
 - [Configuration](#configuration)
 - [Platform differences](#platform-differences)
 - [FAQ](#faq)
@@ -215,6 +216,12 @@ While the app is in "Testing", Google expires the authorization **every 7 days**
 
 Sync state is kept in a `reminders` file next to the config; the Google credential is stored in `google_token` (encrypted with DPAPI on Windows). "退出 Google 登录" revokes and deletes it.
 
+## Web dashboard
+
+The whole TODO file can also sync both ways with a dashboard page on a server (default <https://hogn.top/todo/>). Anyone can view it; editing needs a token. It shows the live list with deadline rings, today's numbers and streaks, a year-long completion heatmap, 30-day completed / added rhythm, open backlog, a weekday × hour punch card, add-to-done lead times, a full change feed (completed, added, deleted, renamed, deadline set / changed, paused, hidden, moved — tagged Mac / Windows / web), a completion archive, and every version of the file with line diffs and one-click restore.
+
+Turn it on under right-click → **Sync → Sync settings…** (dashboard URL + token), then tick **Sync → Sync to web dashboard**. Local changes upload within seconds; web edits are pulled every minute. The client keeps the last synced text and revision in the `board` file; the server does a line-level three-way merge, so edits from several machines and the web never overwrite each other. Server code: `server/todo-board/` (Python 3 standard library only).
+
 ## Configuration
 
 The config file is `key: value` per line, written automatically; manual edits take effect on restart.
@@ -242,6 +249,9 @@ The config file is `key: value` per line, written automatically; manual edits ta
 | `SyncList` | List for to-dos outside any group (each `##` group maps to a same-named list) | `DesktopTip` |
 | `SyncEvery` | Auto-sync interval (minutes) | `5` |
 | `GoogleClientId` / `GoogleClientSecret` | Your own Google OAuth desktop client | empty |
+| `BoardSync` | Sync with the web dashboard | `0` |
+| `BoardURL` | Dashboard URL | `https://hogn.top/todo` |
+| `BoardToken` | Dashboard write token | empty |
 
 The `deadlines` file only records when each deadline was set (for the progress ring) and whether it has fired; the deadline itself always lives in the TODO file. Both platforms use the same keys; `Window_X/Y` depend on each system's screen coordinates, so share the TODO file rather than the config.
 

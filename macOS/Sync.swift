@@ -784,11 +784,12 @@ final class SyncSettingsDialog: NSObject {
     let alert = NSAlert()
     let listField = NSTextField(), idField = NSTextField(), secretField = NSSecureTextField()
     let everyField = NSTextField()
+    let boardURLField = NSTextField(), boardTokenField = NSSecureTextField()
 
     override init() {
         super.init()
-        alert.messageText = "提醒事项同步设置"
-        alert.informativeText = "TODO.txt 里每个一级分组（## 名称）对应提醒事项和 Google Tasks 中的同名列表，不在分组里的待办对应下面的默认列表；勾选完成、截止时间、增删改双向同步。Google 需要你自己的 OAuth 客户端（桌面应用类型），步骤见 README。"
+        alert.messageText = "同步设置"
+        alert.informativeText = "提醒事项 / Google Tasks：TODO.txt 里每个一级分组（## 名称）对应同名列表，不在分组里的待办对应下面的默认列表；Google 需要你自己的 OAuth 客户端（桌面应用类型），步骤见 README。网页看板：整个 TODO 文件与服务器上的看板页面双向同步，令牌在服务器数据目录的 token 文件里。"
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "保存并登录 Google")
         alert.addButton(withTitle: "取消")
@@ -805,6 +806,8 @@ final class SyncSettingsDialog: NSObject {
         row("自动同步间隔（分钟）", everyField, "\(cfg.syncEvery)")
         row("Google OAuth 客户端 ID", idField, cfg.googleClientId, "xxxx.apps.googleusercontent.com")
         row("Google OAuth 客户端密钥", secretField, cfg.googleClientSecret)
+        row("网页看板地址", boardURLField, cfg.boardURL, "https://hogn.top/todo")
+        row("网页看板令牌", boardTokenField, cfg.boardToken)
         v.setFrameSize(NSSize(width: W, height: y))
         alert.accessoryView = v
         alert.window.initialFirstResponder = listField
@@ -820,6 +823,118 @@ final class SyncSettingsDialog: NSObject {
         cfg.syncEvery = max(1, min(1440, Int(trimmed(everyField.stringValue)) ?? cfg.syncEvery))
         cfg.googleClientId = trimmed(idField.stringValue)
         cfg.googleClientSecret = trimmed(secretField.stringValue)
+        var u = trimmed(boardURLField.stringValue)
+        while u.hasSuffix("/") { u.removeLast() }
+        if !u.isEmpty { cfg.boardURL = u }
+        cfg.boardToken = trimmed(boardTokenField.stringValue)
         return r == .alertFirstButtonReturn ? 1 : 2
+    }
+}
+
+// MARK: - 网页看板（服务器上的待办记录与分析页面）
+//
+// 整个 TODO 文件与服务器双向同步：本地保存上次同步后的全文（base）与版本号；
+// 本地有改动就连同 base 的版本号一起提交，服务器做三方合并后返回最新全文，本地再写回。
+// 与 Windows 版（DesktopTip.cpp 的 RunBoardSync）同一协议、同一状态文件格式（第一行版本号，其后为全文）。
+
+let boardStateURL = supportDir.appendingPathComponent("board")
+
+final class BoardSync {
+    static let shared = BoardSync()
+    let queue = DispatchQueue(label: "DesktopTip.board")
+    var running = false, pending = false
+    var lastSync: Date?
+    var lastError = ""
+    var timer: Timer?
+    var debounce: DispatchWorkItem?
+    var onFileWritten: (() -> Void)?
+
+    var enabled: Bool { cfg.boardSync && !cfg.boardToken.isEmpty && !cfg.boardURL.isEmpty }
+
+    func start() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.syncNow() }   // 每分钟拉取网页上的改动
+        syncSoon(2.5)
+    }
+
+    func syncSoon(_ delay: Double = 2) {
+        guard enabled else { return }
+        debounce?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.syncNow() }
+        debounce = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+    }
+
+    func syncNow() {
+        guard enabled else { return }
+        if running { pending = true; return }
+        running = true
+        let path = cfg.todoPath, url = cfg.boardURL, token = cfg.boardToken
+        queue.async { [weak self] in
+            var retry = false, wrote = false
+            let err = BoardSync.run(path: path, url: url, token: token, retry: &retry, wrote: &wrote)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.running = false
+                self.lastError = err
+                if err.isEmpty { self.lastSync = Date() }
+                if wrote { self.onFileWritten?() }
+                if retry || self.pending { self.pending = false; self.syncSoon(1.5) }
+            }
+        }
+    }
+
+    static func normalize(_ d: Data) -> String {
+        decodeText(d).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    static func loadState() -> (Int, String) {
+        guard let d = FileManager.default.contents(atPath: boardStateURL.path) else { return (0, "") }
+        let s = String(decoding: d, as: UTF8.self)
+        guard let nl = s.firstIndex(of: "\n") else { return (0, "") }
+        return (Int(s[..<nl]) ?? 0, String(s[s.index(after: nl)...]))
+    }
+
+    static func saveState(_ rev: Int, _ base: String) {
+        try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        try? ("\(rev)\n" + base).write(to: boardStateURL, atomically: true, encoding: .utf8)
+    }
+
+    /// 后台执行；返回错误说明（空 = 成功）
+    static func run(path: String, url: String, token: String, retry: inout Bool, wrote: inout Bool) -> String {
+        guard url.hasPrefix("https://"), let endpoint = URL(string: url + "/api/sync") else { return "网页看板地址应以 https:// 开头" }
+        guard let data = FileManager.default.contents(atPath: path) else { return "读不到 TODO 文件" }
+        let local = normalize(data)
+        let (rev, base) = loadState()
+        let changed = rev == 0 || local != base
+        let deadlines = FileManager.default.contents(atPath: duesURL.path).map { decodeText($0) } ?? ""
+        var body: [String: Any] = ["base_rev": rev, "device": "mac", "deadlines": deadlines]
+        body["text"] = changed ? (local as Any) : NSNull()
+        var req = URLRequest(url: endpoint, timeoutInterval: 30)
+        req.httpMethod = "POST"
+        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let r = httpSync(req)
+        if r.status == 401 { return "网页看板令牌无效" }
+        guard (200..<300).contains(r.status) else { return r.error ?? "网页看板请求失败（HTTP \(r.status)）" }
+        guard let j = jsonObject(r.data), let newRev = j["rev"] as? Int, let remote = j["text"] as? String else { return "网页看板返回的内容无法识别" }
+        if remote != local {
+            // 写回前再确认文件没有被改过；改过就下一轮再合并
+            guard let now = FileManager.default.contents(atPath: path), normalize(now) == local else { retry = true; return "" }
+            guard (try? remote.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { retry = true; return "无法写入 TODO 文件" }
+            wrote = true
+        }
+        saveState(newRev, remote)
+        return ""
+    }
+
+    var statusText: String {
+        if !cfg.boardSync { return "网页看板：未开启" }
+        if cfg.boardToken.isEmpty { return "网页看板：请在同步设置中填写令牌" }
+        if running { return "网页看板：正在同步…" }
+        if !lastError.isEmpty { return "⚠️ " + (lastError.count > 36 ? String(lastError.prefix(36)) + "…" : lastError) }
+        if let t = lastSync { return "网页看板：上次同步 " + makeFormatter("HH:mm").string(from: t) }
+        return "网页看板：尚未同步"
     }
 }

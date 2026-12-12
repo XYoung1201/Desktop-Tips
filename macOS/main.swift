@@ -44,6 +44,10 @@ struct Config {
     var syncEvery = 5            // 自动同步间隔（分钟）
     var googleClientId = ""
     var googleClientSecret = ""
+    // 网页看板（见 Sync.swift 的 BoardSync）
+    var boardSync = false
+    var boardURL = "https://hogn.top/todo"
+    var boardToken = ""
 
     var textColor: NSColor { NSColor(srgbRed: CGFloat(text.r) / 255, green: CGFloat(text.g) / 255, blue: CGFloat(text.b) / 255, alpha: 1) }
     var bgColor: NSColor { NSColor(srgbRed: CGFloat(bg.r) / 255, green: CGFloat(bg.g) / 255, blue: CGFloat(bg.b) / 255, alpha: 1) }
@@ -90,6 +94,9 @@ struct Config {
             case "SyncEvery": c.syncEvery = max(1, min(1440, n))
             case "GoogleClientId": c.googleClientId = val
             case "GoogleClientSecret": c.googleClientSecret = val
+            case "BoardSync": c.boardSync = n != 0
+            case "BoardURL": if !val.isEmpty { c.boardURL = val }
+            case "BoardToken": c.boardToken = val
             default: break
             }
         }
@@ -111,6 +118,7 @@ struct Config {
         out += "CompleteAction: \(completeAction)\n"
         out += "SyncApple: \(syncApple ? 1 : 0)\nSyncGoogle: \(syncGoogle ? 1 : 0)\nSyncList: \(syncList)\n"
         out += "SyncEvery: \(syncEvery)\nGoogleClientId: \(googleClientId)\nGoogleClientSecret: \(googleClientSecret)\n"
+        out += "BoardSync: \(boardSync ? 1 : 0)\nBoardURL: \(boardURL)\nBoardToken: \(boardToken)\n"
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         try? out.write(to: configURL, atomically: true, encoding: .utf8)
     }
@@ -2005,6 +2013,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
         ReminderSync.shared.onFinish = { [weak self] in self?.refresh(force: true) }
         ReminderSync.shared.start()
+        BoardSync.shared.onFileWritten = { [weak self] in self?.refresh(force: true) }
+        BoardSync.shared.start()
     }
 
     /// 菜单栏图标：细线圆环 + 对勾 + 一小段进度弧（模板图，随系统明暗自动着色）
@@ -2141,7 +2151,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if !force && sig == lastMTime && !contentHasPlaceholders { return }
         if sig != lastMTime {
             editor?.fileChangedOnDisk()
-            if lastMTime != nil { ReminderSync.shared.syncSoon() }   // TODO 文件变了：稍后同步到提醒事项
+            if lastMTime != nil { ReminderSync.shared.syncSoon(); BoardSync.shared.syncSoon() }   // TODO 文件变了：稍后同步到提醒事项与网页看板
         }
         lastMTime = sig
         let size = card.relayout()
@@ -2323,16 +2333,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         add(m, "外观设置…", #selector(showSettings))
         let rs = ReminderSync.shared
         let sync = NSMenu()
+        let bs = BoardSync.shared
         add(sync, rs.statusText, nil, enabled: false)
-        add(sync, "立即同步", #selector(syncNowAction), enabled: rs.enabled && !rs.running)
+        add(sync, bs.statusText, nil, enabled: false)
+        add(sync, "立即同步", #selector(syncNowAction), enabled: (rs.enabled && !rs.running) || bs.enabled)
         sync.addItem(.separator())
         add(sync, "同步苹果提醒事项", #selector(toggleSyncApple), checked: cfg.syncApple)
         add(sync, "同步 Google Tasks", #selector(toggleSyncGoogle), checked: cfg.syncGoogle && rs.googleSignedIn)
         if rs.googleSignedIn { add(sync, "退出 Google 登录", #selector(googleSignOut)) }
         else { add(sync, "登录 Google…", #selector(googleSignIn)) }
         sync.addItem(.separator())
+        add(sync, "同步到网页看板", #selector(toggleBoardSync), checked: cfg.boardSync)
+        add(sync, "打开网页看板", #selector(openBoard))
+        sync.addItem(.separator())
         add(sync, "同步设置…", #selector(showSyncSettings))
-        submenu(m, "提醒事项同步", sync)
+        submenu(m, "同步", sync)
         let file = NSMenu()
         add(file, "刷新", #selector(refreshAction))
         add(file, "用默认应用打开", #selector(openExternally))
@@ -2347,7 +2362,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     // MARK: Reminders sync
 
-    @objc func syncNowAction() { ReminderSync.shared.syncNow() }
+    @objc func syncNowAction() { ReminderSync.shared.syncNow(); BoardSync.shared.syncNow() }
+    @objc func toggleBoardSync() {
+        if cfg.boardSync { cfg.boardSync = false; saveConfig(); return }
+        cfg.boardSync = true
+        if cfg.boardToken.isEmpty {
+            let r = SyncSettingsDialog().run()
+            if r == 0 || cfg.boardToken.isEmpty { cfg.boardSync = false; saveConfig(); return }
+        }
+        saveConfig()
+        BoardSync.shared.syncNow()
+    }
+    @objc func openBoard() {
+        if let u = URL(string: cfg.boardURL + "/") { NSWorkspace.shared.open(u) }
+    }
     @objc func toggleSyncApple() {
         cfg.syncApple.toggle(); saveConfig()
         if cfg.syncApple { ReminderSync.shared.syncNow() }
@@ -2377,6 +2405,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         guard r > 0 else { return }
         saveConfig()
         ReminderSync.shared.reschedule()
+        BoardSync.shared.syncNow()
         if r == 2 {
             if cfg.googleClientId.isEmpty || cfg.googleClientSecret.isEmpty {
                 let a = NSAlert(); a.messageText = "请先填写 Google OAuth 客户端 ID 和密钥"; a.runModal(); return

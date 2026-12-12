@@ -89,6 +89,8 @@ using namespace std::chrono;
 #define ID_SYNC_LOGIN 303
 #define ID_SYNC_LOGOUT 304
 #define ID_SYNC_SETTINGS 305
+#define ID_BOARD_TOGGLE 306
+#define ID_BOARD_OPEN 307
 #define ID_TASK_DELETE 120        // 删除任务（会同步删除提醒事项 / Google Tasks 中的对应条目）
 
 #define ID_TASK_CD_FIRST 101      // 101..108 = 快速倒计时（换算成截止时间）
@@ -114,10 +116,13 @@ using namespace std::chrono;
 #define TIMER_HOVER_HIDE 4
 #define TIMER_SYNC 5              // 定时同步提醒事项
 #define TIMER_SYNC_SOON 6         // 改动后稍等片刻再同步（合并多次改动）
+#define TIMER_BOARD 7             // 定时与网页看板同步
+#define TIMER_BOARD_SOON 8        // 改动后稍等片刻再同步到网页看板
 
 #define WM_REMINDER_STOP (WM_APP + 1)
 #define WM_SYNC_DONE (WM_APP + 2)
 #define WM_GOOGLE_LOGIN_DONE (WM_APP + 3)
+#define WM_BOARD_DONE (WM_APP + 4)
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -178,6 +183,10 @@ static int g_syncEvery = 5;                     // 配置键 SyncEvery：自动�
 static std::string g_googleClientId;            // 配置键 GoogleClientId
 static std::string g_googleClientSecret;        // 配置键 GoogleClientSecret
 static std::mutex g_syncFileMutex;              // 同步线程写 TODO 文件时与界面线程互斥
+// 网页看板（服务器上的待办记录与分析页面，与 TODO 文件双向同步）
+static bool g_boardSync = false;                // 配置键 BoardSync
+static std::string g_boardUrl = "https://hogn.top/todo";   // 配置键 BoardURL
+static std::string g_boardToken;                // 配置键 BoardToken（写入令牌）
 static bool SyncEnabled();
 static void AppendSyncMenu(HMENU hMenu);
 static bool g_hasDuePill = false;               // 当前卡片上是否有截止时间胶囊（需要每秒刷新）
@@ -540,6 +549,7 @@ static bool WriteTodoFileLinesW(const std::vector<std::wstring>& lines)
         }
     }
     if (hWnd && SyncEnabled()) SetTimer(hWnd, TIMER_SYNC_SOON, 3000, nullptr);   // 稍后把改动同步到提醒事项
+    if (hWnd && g_boardSync) SetTimer(hWnd, TIMER_BOARD_SOON, 2000, nullptr);    // 稍后同步到网页看板
     return true;
 }
 
@@ -3138,6 +3148,9 @@ void confWrite() {
     ofs << "SyncEvery: " << g_syncEvery << std::endl;
     ofs << "GoogleClientId: " << g_googleClientId << std::endl;
     ofs << "GoogleClientSecret: " << g_googleClientSecret << std::endl;
+    ofs << "BoardSync: " << (g_boardSync ? 1 : 0) << std::endl;
+    ofs << "BoardURL: " << g_boardUrl << std::endl;
+    ofs << "BoardToken: " << g_boardToken << std::endl;
 }
 
 // 简单的窗口过程，用于绘制文本
@@ -4752,14 +4765,14 @@ static std::wstring SyncStatusText()
 }
 
 // ---------------------------------------------------------------- 同步设置对话框
-#define IDC_SYNC_EDIT_FIRST 3001   // 3001..3005
+#define IDC_SYNC_EDIT_FIRST 3001   // 3001..3006
 #define IDC_SYNC_SAVE 3010
 #define IDC_SYNC_SAVE_LOGIN 3011
 
 struct SyncDlgState {
     double k = 1; HFONT font = NULL, fontBold = NULL, fontSmall = NULL;
-    HWND edits[5] = {};
-    std::wstring vals[5];
+    HWND edits[6] = {};
+    std::wstring vals[6];
     int result = 0;   // 0 取消，1 保存，2 保存并登录
 };
 
@@ -4780,16 +4793,16 @@ static LRESULT CALLBACK SyncDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         };
         const int W = 440, P = 22;
         int y = 16;
-        mk(0, L"STATIC", L"提醒事项同步设置", 0, P, y, W - 2 * P, 24, 0, s->fontBold);
+        mk(0, L"STATIC", L"同步设置", 0, P, y, W - 2 * P, 24, 0, s->fontBold);
         y += 28;
-        mk(0, L"STATIC", L"TODO 中每个一级分组（## 名称）对应 Google Tasks 中的同名列表，不在分组里的待办对应下面的默认列表；勾选、截止日期、增删改双向同步。需要你自己的 Google OAuth 客户端（桌面应用类型），步骤见 README。苹果提醒事项请在 macOS 版中开启。",
+        mk(0, L"STATIC", L"Google Tasks：TODO 中每个一级分组（## 名称）对应同名列表，不在分组里的待办对应下面的默认列表；需要你自己的 Google OAuth 客户端（桌面应用类型），步骤见 README。网页看板：整个 TODO 文件与服务器上的看板页面双向同步，令牌在服务器数据目录的 token 文件里。",
            SS_NOPREFIX, P, y, W - 2 * P, 58, 0, s->fontSmall);
         y += 64;
-        static const wchar_t* labels[4] = { L"未分组待办对应的列表名", L"自动同步间隔（分钟）", L"Google OAuth 客户端 ID", L"Google OAuth 客户端密钥" };
-        for (int i = 0; i < 4; ++i) {
+        static const wchar_t* labels[6] = { L"未分组待办对应的列表名", L"自动同步间隔（分钟）", L"Google OAuth 客户端 ID", L"Google OAuth 客户端密钥", L"网页看板地址", L"网页看板令牌" };
+        for (int i = 0; i < 6; ++i) {
             mk(0, L"STATIC", labels[i], 0, P, y, W - 2 * P, 20, 0, s->font);
             y += 22;
-            s->edits[i] = mk(WS_EX_CLIENTEDGE, L"EDIT", s->vals[i].c_str(), WS_TABSTOP | ES_AUTOHSCROLL | (i == 3 ? ES_PASSWORD : 0),
+            s->edits[i] = mk(WS_EX_CLIENTEDGE, L"EDIT", s->vals[i].c_str(), WS_TABSTOP | ES_AUTOHSCROLL | ((i == 3 || i == 5) ? ES_PASSWORD : 0),
                              P, y, W - 2 * P, 28, IDC_SYNC_EDIT_FIRST + i, s->font);
             y += 38;
         }
@@ -4806,7 +4819,7 @@ static LRESULT CALLBACK SyncDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     case WM_COMMAND: {
         int id = LOWORD(wParam);
         if (id == IDC_SYNC_SAVE || id == IDOK || id == IDC_SYNC_SAVE_LOGIN) {
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 6; ++i) {
                 wchar_t buf[1024] = { 0 };
                 GetWindowTextW(s->edits[i], buf, 1024);
                 s->vals[i] = TrimCopy(buf);
@@ -4849,8 +4862,10 @@ static int ShowSyncSettings(HWND owner)
     st.vals[1] = std::to_wstring(g_syncEvery);
     st.vals[2] = SyncU2W(g_googleClientId);
     st.vals[3] = SyncU2W(g_googleClientSecret);
+    st.vals[4] = SyncU2W(g_boardUrl);
+    st.vals[5] = SyncU2W(g_boardToken);
 
-    int clientH = 16 + 28 + 64 + 4 * 60 + 6 + 32 + 20;
+    int clientH = 16 + 28 + 64 + 6 * 60 + 6 + 32 + 20;
     RECT rc = { 0, 0, (LONG)(440 * st.k), (LONG)(clientH * st.k) };
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     DWORD ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
@@ -4858,7 +4873,7 @@ static int ShowSyncSettings(HWND owner)
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
     RECT wa;
     SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
-    HWND dlg = CreateWindowExW(ex, L"DesktopTipSyncDialog", L"提醒事项同步", style,
+    HWND dlg = CreateWindowExW(ex, L"DesktopTipSyncDialog", L"同步设置", style,
         wa.left + ((wa.right - wa.left) - w) / 2, wa.top + ((wa.bottom - wa.top) - h) / 2, w, h, owner, NULL, GetModuleHandle(NULL), &st);
     if (dlg) {
         ShowWindow(dlg, SW_SHOW);
@@ -4878,6 +4893,10 @@ static int ShowSyncSettings(HWND owner)
         if (every > 0) g_syncEvery = (std::min)(1440, every);
         g_googleClientId = SyncW2U(st.vals[2]);
         g_googleClientSecret = SyncW2U(st.vals[3]);
+        std::string url = SyncW2U(st.vals[4]);
+        while (!url.empty() && url.back() == '/') url.pop_back();
+        if (!url.empty()) g_boardUrl = url;
+        g_boardToken = SyncW2U(st.vals[5]);
     }
     return st.result;
 }
@@ -4897,11 +4916,201 @@ static void StartGoogleSignIn(HWND hwnd)
     GoogleLoginAsync(hwnd);
 }
 
+// ---------------------------------------------------------------- 网页看板同步
+// 整个 TODO 文件与服务器双向同步：本地保存上次同步后的全文（base）与版本号；
+// 本地有改动就连同 base 的版本号一起提交，服务器做三方合并后返回最新全文，本地再写回。
+static const char* BOARD_STATE_PATH = "C:\\ProgramData\\DesktopTip\\board";
+static std::atomic<bool> g_boardRunning{ false };
+static bool g_boardPending = false;
+static long long g_boardLastAt = 0;
+static std::wstring g_boardError;
+static fs::file_time_type g_boardSeenMTime{};
+
+static bool BoardEnabled() { return g_boardSync && !g_boardToken.empty() && !g_boardUrl.empty(); }
+
+static std::string BoardNormalize(const std::string& bytes)
+{
+    std::string u = WideToUtf8(DecodeAutoToUtf16(bytes));
+    std::string o; o.reserve(u.size());
+    for (size_t i = 0; i < u.size(); ++i) {
+        if (u[i] == '\r') { o += '\n'; if (i + 1 < u.size() && u[i + 1] == '\n') ++i; }
+        else o += u[i];
+    }
+    return o;
+}
+
+static void LoadBoardState(long long& rev, std::string& base)
+{
+    rev = 0; base.clear();
+    std::ifstream f(BOARD_STATE_PATH, std::ios::binary);
+    if (!f.is_open()) return;
+    std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    size_t nl = all.find('\n');
+    if (nl == std::string::npos) return;
+    rev = atoll(all.substr(0, nl).c_str());
+    base = all.substr(nl + 1);
+}
+
+static void SaveBoardState(long long rev, const std::string& base)
+{
+    std::error_code ec;
+    fs::create_directories(TIMERS_DIR, ec);
+    std::ofstream f(BOARD_STATE_PATH, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return;
+    std::string head = std::to_string(rev) + "\n";
+    f.write(head.data(), (std::streamsize)head.size());
+    f.write(base.data(), (std::streamsize)base.size());
+}
+
+// https://host[/前缀] → host 与前缀
+static bool SplitBoardUrl(const std::string& url, std::wstring& host, std::string& prefix)
+{
+    std::string u = url;
+    if (u.compare(0, 8, "https://") != 0) return false;
+    u = u.substr(8);
+    size_t sl = u.find('/');
+    host = SyncU2W(sl == std::string::npos ? u : u.substr(0, sl));
+    prefix = sl == std::string::npos ? "" : u.substr(sl);
+    while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+    return !host.empty();
+}
+
+struct BoardJob { std::string todoPath, url, token; };
+
+// 后台线程执行；返回错误说明（空 = 成功）。wrote = 是否改写了本地文件
+static std::wstring RunBoardSync(const BoardJob& job, bool& retry, bool& wrote)
+{
+    retry = false; wrote = false;
+    std::wstring host; std::string prefix;
+    if (!SplitBoardUrl(job.url, host, prefix)) return L"网页看板地址应以 https:// 开头";
+    std::string original;
+    {
+        std::ifstream f(job.todoPath, std::ios::binary);
+        if (!f.is_open()) return L"读不到 TODO 文件";
+        original.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    std::string local = BoardNormalize(original);
+    long long rev = 0; std::string base;
+    LoadBoardState(rev, base);
+    bool changed = (rev == 0) || local != base;
+    std::string deadlines;
+    {
+        std::ifstream f(DUES_PATH, std::ios::binary);
+        if (f.is_open()) deadlines.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    std::string body = "{\"base_rev\":" + std::to_string(rev) + ",\"device\":\"windows\",\"text\":" +
+                       (changed ? JQuote(local) : std::string("null")) + ",\"deadlines\":" + JQuote(WideToUtf8(DecodeAutoToUtf16(deadlines))) + "}";
+    std::wstring h = L"Authorization: Bearer " + SyncU2W(job.token) + L"\r\nContent-Type: application/json; charset=utf-8\r\n";
+    HttpResult r = HttpsRequest(L"POST", host.c_str(), prefix + "/api/sync", h, body);
+    if (r.status == 401) return L"网页看板令牌无效";
+    if (r.status < 200 || r.status >= 300) return !r.error.empty() ? r.error : L"网页看板请求失败（HTTP " + std::to_wstring(r.status) + L"）";
+    JVal j = JParseAll(r.body);
+    const JVal* jr = j.get("rev");
+    const JVal* jt = j.get("text");
+    if (!jr || !jt || jt->t != JVal::STR) return L"网页看板返回的内容无法识别";
+    long long newRev = (long long)jr->n;
+    const std::string& remote = jt->s;
+    if (remote != local) {
+        std::lock_guard<std::mutex> lk(g_syncFileMutex);
+        std::ifstream f(job.todoPath, std::ios::binary);
+        std::string now((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        f.close();
+        if (BoardNormalize(now) != local) { retry = true; return L""; }   // 期间文件又被改过：下一轮再合并
+        std::ofstream o(job.todoPath, std::ios::binary | std::ios::trunc);
+        if (!o.is_open()) { retry = true; return L"无法写入 TODO 文件"; }
+        o.write(remote.data(), (std::streamsize)remote.size());
+        wrote = true;
+    }
+    SaveBoardState(newRev, remote);
+    return L"";
+}
+
+static void BoardSyncNow(HWND hwnd)
+{
+    if (!BoardEnabled()) return;
+    if (g_boardRunning) { g_boardPending = true; return; }
+    g_boardRunning = true;
+    BoardJob job{ TODO_PATH, g_boardUrl, g_boardToken };
+    std::thread([hwnd, job]() {
+        bool retry = false, wrote = false;
+        std::wstring err = RunBoardSync(job, retry, wrote);
+        PostMessageW(hwnd, WM_BOARD_DONE, (retry ? 1 : 0) | (wrote ? 2 : 0), (LPARAM)new std::wstring(err));
+    }).detach();
+}
+
+static void BoardSoon(HWND hwnd, UINT ms = 2000)
+{
+    if (BoardEnabled()) SetTimer(hwnd, TIMER_BOARD_SOON, ms, nullptr);
+}
+
+static void BoardReschedule(HWND hwnd)
+{
+    SetTimer(hwnd, TIMER_BOARD, 60000, nullptr);   // 每分钟拉取一次网页上的改动
+}
+
+static void BoardCheckFileChanged(HWND hwnd)
+{
+    std::error_code ec;
+    auto t = fs::last_write_time(TODO_PATH, ec);
+    if (ec) return;
+    if (g_boardSeenMTime != fs::file_time_type{} && t != g_boardSeenMTime) BoardSoon(hwnd);
+    g_boardSeenMTime = t;
+}
+
+static std::wstring BoardStatusText()
+{
+    if (!g_boardSync) return L"网页看板：未开启";
+    if (g_boardToken.empty()) return L"网页看板：请在同步设置中填写令牌";
+    if (g_boardRunning) return L"网页看板：正在同步…";
+    if (!g_boardError.empty()) {
+        std::wstring e = g_boardError;
+        if (e.size() > 36) e = e.substr(0, 36) + L"…";
+        return L"⚠ " + e;
+    }
+    if (g_boardLastAt) {
+        std::tm t = LocalTm(g_boardLastAt);
+        wchar_t b[48]; swprintf(b, 48, L"网页看板：上次同步 %02d:%02d", t.tm_hour, t.tm_min);
+        return b;
+    }
+    return L"网页看板：尚未同步";
+}
+
+static bool HandleBoardMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_BOARD_DONE) {
+        std::unique_ptr<std::wstring> err((std::wstring*)lParam);
+        g_boardRunning = false;
+        g_boardError = *err;
+        if (err->empty()) g_boardLastAt = NowEpoch();
+        std::error_code ec;
+        g_boardSeenMTime = fs::last_write_time(TODO_PATH, ec);   // 自己写的改动不再触发
+        if (wParam & 2) { RenderTip(hwnd); SyncSoon(hwnd); }     // 网页上的改动：刷新卡片，并转给提醒事项同步
+        if ((wParam & 1) || g_boardPending) { g_boardPending = false; BoardSoon(hwnd, 1500); }
+        return true;
+    }
+    if (message == WM_TIMER && wParam == TIMER_BOARD_SOON) { KillTimer(hwnd, TIMER_BOARD_SOON); BoardSyncNow(hwnd); return true; }
+    if (message == WM_TIMER && wParam == TIMER_BOARD) { BoardSyncNow(hwnd); return true; }
+    return false;
+}
+
 // WM_COMMAND 中的同步菜单项；处理了返回 true
 static bool HandleSyncCommand(HWND hwnd, int id)
 {
     switch (id) {
-    case ID_SYNC_NOW: SyncNow(hwnd); return true;
+    case ID_SYNC_NOW: SyncNow(hwnd); BoardSyncNow(hwnd); return true;
+    case ID_BOARD_TOGGLE:
+        if (g_boardSync) { g_boardSync = false; confWrite(); return true; }
+        g_boardSync = true;
+        if (g_boardToken.empty()) {
+            int r = ShowSyncSettings(hwnd);
+            if (!r || g_boardToken.empty()) { g_boardSync = false; confWrite(); return true; }
+        }
+        confWrite();
+        BoardSyncNow(hwnd);
+        return true;
+    case ID_BOARD_OPEN:
+        ShellExecuteW(NULL, L"open", SyncU2W(g_boardUrl + "/").c_str(), NULL, NULL, SW_SHOWNORMAL);
+        return true;
     case ID_SYNC_GOOGLE:
         if (g_syncGoogle && GoogleSignedIn()) { g_syncGoogle = false; confWrite(); return true; }
         g_syncGoogle = true; confWrite();
@@ -4914,6 +5123,7 @@ static bool HandleSyncCommand(HWND hwnd, int id)
         if (!r) return true;
         confWrite();
         SyncReschedule(hwnd);
+        BoardSyncNow(hwnd);
         if (r == 2) StartGoogleSignIn(hwnd); else SyncNow(hwnd);
         return true;
     }
@@ -4925,15 +5135,19 @@ static void AppendSyncMenu(HMENU hMenu)
 {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, SyncStatusText().c_str());
-    AppendMenuW(m, MF_STRING | ((SyncEnabled() && !g_syncRunning) ? 0 : MF_GRAYED), ID_SYNC_NOW, L"立即同步");
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, BoardStatusText().c_str());
+    AppendMenuW(m, MF_STRING | (((SyncEnabled() && !g_syncRunning) || BoardEnabled()) ? 0 : MF_GRAYED), ID_SYNC_NOW, L"立即同步");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | ((g_syncGoogle && GoogleSignedIn()) ? MF_CHECKED : 0), ID_SYNC_GOOGLE, L"同步 Google Tasks");
     if (GoogleSignedIn()) AppendMenuW(m, MF_STRING, ID_SYNC_LOGOUT, L"退出 Google 登录");
     else AppendMenuW(m, MF_STRING | (g_googleLoginRunning ? MF_GRAYED : 0), ID_SYNC_LOGIN, L"登录 Google…");
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"苹果提醒事项：请在 macOS 版中同步");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING | (g_boardSync ? MF_CHECKED : 0), ID_BOARD_TOGGLE, L"同步到网页看板");
+    AppendMenuW(m, MF_STRING, ID_BOARD_OPEN, L"打开网页看板");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_SYNC_SETTINGS, L"同步设置…");
-    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)m, L"提醒事项同步");
+    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)m, L"同步");
 }
 
 // 窗口消息：同步 / 登录完成；处理了返回 true
@@ -4966,6 +5180,7 @@ static bool HandleSyncMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     if (HandleSyncMessage(hWnd, message, wParam, lParam)) return 0;
+    if (HandleBoardMessage(hWnd, message, wParam, lParam)) return 0;
     switch (message)
     {
     case WM_CREATE:
@@ -4980,6 +5195,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         SetTimer(hWnd, TIMER_REMINDER_CHECK, 1000, nullptr);
         SyncReschedule(hWnd);
         SetTimer(hWnd, TIMER_SYNC_SOON, 3000, nullptr);   // 启动后同步一次
+        BoardReschedule(hWnd);
+        SetTimer(hWnd, TIMER_BOARD_SOON, 2500, nullptr);  // 启动后与网页看板同步一次
         return 0;
     }
     case WM_WINDOWPOSCHANGING:
@@ -5327,6 +5544,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             }
             RenderTip(hWnd);
             SyncCheckFileChanged(hWnd);
+            BoardCheckFileChanged(hWnd);
         }
         if (wParam == TIMER_REMINDER_CHECK) {
             CheckDeadlines(hWnd);
@@ -5665,6 +5883,15 @@ void readFromFile(int& x, int& y) {
         else if (line.find("SyncEvery:") == 0) {
             int v = std::atoi(line.substr(line.find(":") + 1).c_str());
             if (v > 0) g_syncEvery = (std::min)(1440, v);
+        }
+        else if (line.find("BoardSync:") == 0) {
+            g_boardSync = (std::atoi(line.substr(line.find(":") + 1).c_str()) != 0);
+        }
+        else if (line.find("BoardURL:") == 0 || line.find("BoardToken:") == 0) {
+            std::string v = line.substr(line.find(":") + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\r' || v.back() == '\t')) v.pop_back();
+            if (line[5] == 'U') { if (!v.empty()) g_boardUrl = v; } else g_boardToken = v;
         }
         else if (line.find("GoogleClientId:") == 0 || line.find("GoogleClientSecret:") == 0) {
             std::string v = line.substr(line.find(":") + 1);
