@@ -575,7 +575,8 @@ function formatLine(L) {
   if (L.paused) { if (L.repeat > 0) s += " _EVERY=" + repText(L.repeat); s += " _PAUSE=" + spanText(L.pauseLeft); marker = true; }
   else {
     if (L.due != null) { s += " @" + fmtDue(L.due); marker = true; }
-    if (L.due != null && L.repeat > 0) s += " _EVERY=" + repText(L.repeat);
+    // 有截止时间：截止前的周期提醒 / 倒计时的一轮时长；没有截止时间的待办：长期周期提醒
+    if (L.repeat > 0 && (L.due != null || L.kind === "todo")) { s += " _EVERY=" + repText(L.repeat); marker = true; }
     if (L.due != null && L.cd && L.kind === "todo") s += " _CD";
   }
   if (L.showDate && (L.due != null || L.paused)) { s += " _DATE"; marker = true; }
@@ -1204,6 +1205,10 @@ function openMenu(anchor, line) {
   if (L.due != null && (L.cd || L.kind === "countdown")) items.push(["pause", "暂停倒计时", () => editLine(line, x => { x.pauseLeft = Math.max(1, x.due - now()); x.paused = true; x.due = null; }, "已暂停")]);
   if (L.paused) items.push(["play", "继续倒计时", () => editLine(line, x => { x.due = now() + x.pauseLeft; x.paused = false; x.pauseLeft = 0; }, "已继续")]);
   if (L.due != null || L.paused) items.push(["x", "取消截止时间", () => editLine(line, x => { x.due = null; x.paused = false; x.cd = false; x.repeat = 0; }, "已取消截止时间")]);
+  if (L.kind === "todo" && L.due == null && !L.paused) {   // 没有截止时间：长期周期提醒（DesktopTip 每隔该间隔提醒一次）
+    items.push(["cycle", L.repeat ? `周期提醒（每 ${repSpan(L.repeat)}）…` : "周期提醒…", () => promptEvery(line, L)]);
+    if (L.repeat) items.push(["x", "关闭周期提醒", () => editLine(line, x => { x.repeat = 0; }, "已关闭周期提醒")]);
+  }
   items.push(null, [L.hide ? "eye" : "eyeoff", L.hide ? "在桌面显示" : "在桌面隐藏", () => editLine(line, x => { x.hide = !x.hide; }, L.hide ? "已取消隐藏" : "已在桌面隐藏")]);
   items.push(null, ["trash", "删除", () => { if (confirmDel(L.text)) deleteLine(line, "已删除"); }, "danger"]);
   menuEl = document.createElement("div"); menuEl.className = "menu";
@@ -1239,7 +1244,7 @@ function promptDue(line, L) {
   modal(`<h4>截止时间</h4><p>「${esc(L.text)}」· 按东八区时间</p>
     <div class="quick">${[["1 小时后", T + 3600], ["今晚 22:00", (() => { const q = tparts(T); return cnEpoch(q.y, q.mo, q.d, 22); })()], ["明天 18:00", (() => { const q = tparts(T + DAY); return cnEpoch(q.y, q.mo, q.d, 18); })()], ["一周后", T + 7 * DAY]].map(([l, v]) => `<button class="btn" data-q="${v}">${l}</button>`).join("")}</div>
     <div class="f"><label>日期与时间</label><input class="inp" type="datetime-local" step="60" id="md" value="${p.y}-${pad(p.mo)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}"></div>
-    <div class="f"><label>周期（_EVERY）：固定日期为截止前每隔多久提醒，倒计时为到点后再计一轮的时长</label><select class="inp" id="mr"><option value="0">无</option>${[[1800, "30 分钟"], [3600, "1 小时"], [DAY, "1 天"], [7 * DAY, "1 周"], ...(L.repeat && ![1800, 3600, DAY, 7 * DAY].includes(L.repeat) ? [[L.repeat, repSpan(L.repeat)]] : [])].map(([v, l]) => `<option value="${v}" ${L.repeat === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    <div class="f"><label>周期（_EVERY）：固定日期为截止前每隔多久提醒，倒计时为到点后再计一轮的时长（不设截止时间的待办可在菜单「周期提醒」里设为长期周期提醒）</label><select class="inp" id="mr"><option value="0">无</option>${[[1800, "30 分钟"], [3600, "1 小时"], [DAY, "1 天"], [7 * DAY, "1 周"], ...(L.repeat && ![1800, 3600, DAY, 7 * DAY].includes(L.repeat) ? [[L.repeat, repSpan(L.repeat)]] : [])].map(([v, l]) => `<option value="${v}" ${L.repeat === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
     <div class="act"><button class="btn" data-x>取消</button><button class="btn pri" data-ok>保存</button></div>`, m => {
     $$("[data-q]", m).forEach(b => b.onclick = () => { const q = tparts(+b.dataset.q); $("#md", m).value = `${q.y}-${pad(q.mo)}-${pad(q.d)}T${pad(q.h)}:${pad(q.mi)}`; });
     $("[data-x]", m).onclick = closeModal;
@@ -1248,6 +1253,17 @@ function promptDue(line, L) {
       const due = cnEpoch(+mm[1], +mm[2], +mm[3], +mm[4], +mm[5]); const rep = +$("#mr", m).value;
       closeModal(); editLine(line, x => { x.due = due; x.paused = false; x.pauseLeft = 0; x.repeat = rep; x.cd = false; }, "截止时间已更新");
     };
+  });
+}
+
+function promptEvery(line, L) {
+  const opts = [[900, "15 分钟"], [1800, "30 分钟"], [3600, "1 小时"], [7200, "2 小时"], [14400, "4 小时"], [DAY, "1 天"], [7 * DAY, "1 周"]];
+  if (L.repeat && !opts.some(o => o[0] === L.repeat)) opts.push([L.repeat, repSpan(L.repeat)]);
+  modal(`<h4>周期提醒</h4><p>「${esc(L.text)}」没有截止时间：DesktopTip 会从现在起每隔这段时间提醒一次，直到完成或关闭。</p>
+    <div class="f"><label>间隔（_EVERY）</label><select class="inp" id="mr">${opts.map(([v, l]) => `<option value="${v}" ${(L.repeat || 3600) === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    <div class="act"><button class="btn" data-x>取消</button><button class="btn pri" data-ok>保存</button></div>`, m => {
+    $("[data-x]", m).onclick = closeModal;
+    $("[data-ok]", m).onclick = () => { const rep = +$("#mr", m).value; closeModal(); editLine(line, x => { x.repeat = rep; }, "周期提醒已设定"); };
   });
 }
 

@@ -106,7 +106,7 @@ The **start** of a line sets its role; **trailing markers** set its state (any o
 | `_HIDE` | Hides the group (with everything in it) or the task |
 | `_SHOW` | (task/countdown) Stays visible even when its group is folded or hidden |
 | `@2026-12-31 18:00:00` | Deadline; a date alone means 23:59:59, minutes-only also works |
-| `_EVERY=1h` | Period (units `s` `m` `h` `d`): a fixed-date task reminds every period before its deadline; for a countdown it is the length of the next round. The old `/1h` form is rewritten to `_EVERY=1h` |
+| `_EVERY=1h` | Period (units `s` `m` `h` `d`): a fixed-date task reminds every period before its deadline; for a countdown it is the length of the next round; **a to-do with no deadline** reminds every period, indefinitely, until it is done or the reminder is turned off. The old `/1h` form is rewritten to `_EVERY=1h` |
 | `_CD` | (task) The deadline was set as a countdown (remaining time) and can be paused; task deadlines without it are fixed dates |
 | `_DATE` | The pill shows the deadline date instead of the time left (default) |
 | `_PAUSE=25m30s` | The countdown is paused, with the time left when it was paused (the line has no `@deadline` meanwhile); resuming recomputes the deadline from it |
@@ -149,6 +149,7 @@ Task countdowns and standalone countdowns are one mechanism: **always stored as 
 - **Display**: a thin ring pill shows time remaining; amber when near, coral when overdue. **Click the pill** to toggle between remaining time and the deadline itself.
 - **Display**: pills show the time left by default; click a pill or use right-click ▸ 截止时间 ▸ 显示为截止日期 to switch that task to its date (`_DATE`).
 - **Periodic reminders**: right-click a fixed-date task ▸ 截止时间 ▸ 周期提醒 to pick a period (`_EVERY=1h`). Each reminder before the deadline shows “继续提醒 · 20s”; if it is not clicked within 20 seconds the `_EVERY` is removed.
+- **Ongoing periodic reminders (no deadline)**: a to-do without a deadline can also get a period from right-click ▸ 截止时间 ▸ 周期提醒, or by writing `_EVERY=1d` at the end of the line (e.g. `- Vocabulary _EVERY=1d`). It reminds once per period from when the period was set (or first read), and keeps going until the item is checked off or the reminder is turned off. Its banner offers 完成 / 关闭周期提醒 / 知道了, with no 20-second limit, and ignoring it never removes the `_EVERY`. The schedule is kept in the `deadlines` file, so it survives restarts; reminders missed while the app was closed are skipped, not replayed. As with every other reminder, hidden items (`_HIDE`, or inside a hidden group) do not pop up. The web board's item menu can set or turn it off too.
 - **On expiry**: the card comes to the front with a gentle shake and a banner. Nothing loops automatically any more: countdowns offer “再计 25分钟 · 20s” (another round of the same length), fixed-date tasks offer “推迟 X · 20s” (postpone by the last span) and “改截止日期…”. The timed button disappears after 20 seconds. A standalone countdown is removed on OK; a task keeps its deadline and shows as overdue.
 - **Stopwatches** are still per task (start / pause / restart / remove from the task menu; click the pill to pause/resume).
 
