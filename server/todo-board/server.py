@@ -9,7 +9,8 @@
   POST /api/sync          （需令牌）设备 / 网页提交：{base_rev, text|null, device, deadlines?}
                           服务器按 base_rev 做三方合并，返回 {rev, text}
 
-读取公开；写入需要 Authorization: Bearer <令牌>（令牌在数据目录的 token 文件里）。
+写入需要 Authorization: Bearer <令牌>（数据目录的 token 文件）。数据目录里有 view_key 文件时，
+读取也要带查看密钥：?key=…，或请求头 X-View-Key（写入令牌同样可以读取）。
 数据目录默认 /var/lib/todo-board，可用环境变量 TODO_BOARD_DATA 修改；端口 TODO_BOARD_PORT（默认 18977）。
 """
 from __future__ import annotations
@@ -77,6 +78,11 @@ class Store:
     # --- 令牌
     def token(self) -> str:
         return self.token_p.read_text("utf-8").strip()
+
+    def view_key(self) -> str:
+        """查看密钥（数据目录的 view_key 文件）；文件不存在或为空 = 公开可读。"""
+        p = self.root / "view_key"
+        return p.read_text("utf-8").strip() if p.exists() else ""
 
     # --- 版本
     def text(self, rev: int | None = None) -> str | None:
@@ -226,6 +232,13 @@ class Handler(BaseHTTPRequestHandler):
         tok = h[7:].strip() if h.lower().startswith("bearer ") else ""
         return bool(tok) and hmac.compare_digest(tok.encode(), STORE.token().encode())
 
+    def _can_view(self, q) -> bool:
+        need = STORE.view_key()
+        if not need or self._authed():
+            return True
+        got = (q.get("key", [""])[0] or self.headers.get("X-View-Key", "")).strip()
+        return bool(got) and hmac.compare_digest(got.encode(), need.encode())
+
     def do_HEAD(self):
         self.do_GET()
 
@@ -236,6 +249,10 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             body = (HERE / "index.html").read_bytes()
             return self._send(200, body, "text/html; charset=utf-8", "no-cache")
+        if path.startswith("/api/") and path not in ("/api/auth", "/api/key") and not self._can_view(q):
+            return self._json({"error": "需要查看密钥"}, 403)
+        if path == "/api/key":
+            return self._json({"ok": self._can_view(q), "required": bool(STORE.view_key())}, 200 if self._can_view(q) else 403)
         if path == "/api/state":
             with LOCK:
                 st = dict(STORE.state)

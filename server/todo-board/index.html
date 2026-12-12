@@ -626,15 +626,44 @@ const S = {
   rev: 0, text: "", updated: 0, src: "", dues: [], events: [], versions: [],
   doc: null, now: Math.floor(Date.now() / 1000), skew: 0,
   token: localStorage.getItem("todoBoardToken") || "", editable: false,
+  viewKey: localStorage.getItem("todoViewKey") || "",
   tab: "open", q: "", showHidden: localStorage.getItem("todoShowHidden") !== "0",
   feedTab: "key", folded: JSON.parse(localStorage.getItem("todoFolded") || "{}"), vsel: 0, online: false,
 };
 const now = () => Math.floor(Date.now() / 1000) + S.skew;
 
+/* 查看密钥：/todo/?key=… 打开一次后记在本机，并从地址栏去掉 */
+(() => {
+  const u = new URL(location.href), k = u.searchParams.get("key");
+  if (k) { S.viewKey = k.trim(); localStorage.setItem("todoViewKey", S.viewKey); u.searchParams.delete("key"); history.replaceState(null, "", u.pathname + u.search + u.hash); }
+})();
+function authHeaders() {
+  const h = {};
+  if (S.viewKey) h["X-View-Key"] = S.viewKey;
+  if (S.token) h.Authorization = "Bearer " + S.token;
+  return h;
+}
+class NeedKey extends Error {}
 async function getJSON(path) {
-  const r = await fetch(API + path, { cache: "no-store" });
+  const r = await fetch(API + path, { cache: "no-store", headers: authHeaders() });
+  if (r.status === 403) throw new NeedKey("需要查看密钥");
   if (!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
+}
+function askViewKey(wrong) {
+  modal(`<h4>需要查看密钥</h4><p>这份待办清单只对有密钥的人开放。也可以直接打开带密钥的链接：<code>/todo/?key=…</code>，之后这台设备会记住。</p>
+    <div class="f"><input class="inp" id="vk" type="password" placeholder="查看密钥" autocomplete="off"></div><div class="err" id="ve">${wrong ? "密钥不正确" : ""}</div>
+    <div class="act"><button class="btn pri" data-ok>打开</button></div>`, m => {
+    const i = $("#vk", m); i.focus();
+    const ok = async () => {
+      const v = i.value.trim(); if (!v) return;
+      const r = await fetch(API + "key?key=" + encodeURIComponent(v), { cache: "no-store" });
+      if (!r.ok) { $("#ve", m).textContent = "密钥不正确"; return; }
+      S.viewKey = v; localStorage.setItem("todoViewKey", v); closeModal(); start();
+    };
+    $("[data-ok]", m).onclick = ok; i.onkeydown = e => { if (e.key === "Enter") ok(); };
+  });
+  scrim.onmousedown = null;
 }
 async function loadAll() {
   const [st, ev, vs] = await Promise.all([getJSON("state"), getJSON("events"), getJSON("versions")]);
@@ -652,7 +681,7 @@ async function poll() {
       applyState(st); S.events = ev.events || []; S.versions = vs.versions || [];
       renderAll(); toast(`已更新 · 来自 ${SRC[st.src] || st.src}`);
     } else renderLive();
-  } catch { S.online = false; renderLive(); }
+  } catch (e) { S.online = false; renderLive(); if (e instanceof NeedKey) { localStorage.removeItem("todoViewKey"); S.viewKey = ""; askViewKey(true); } }
 }
 
 /* 写入：把改好的全文交给服务器，服务器负责与其它设备的改动合并 */
@@ -1253,7 +1282,7 @@ function promptDue(line, L) {
 
 /* 令牌 */
 async function checkToken(tok) {
-  try { const r = await fetch(API + "auth", { headers: { Authorization: "Bearer " + tok }, cache: "no-store" }); return r.ok; } catch { return false; }
+  try { const r = await fetch(API + "auth", { headers: { ...authHeaders(), Authorization: "Bearer " + tok }, cache: "no-store" }); return r.ok; } catch { return false; }
 }
 function setToken(tok) {
   S.token = tok; S.editable = !!tok;
@@ -1299,10 +1328,16 @@ setInterval(poll, 15000);
 setInterval(() => { if (S.doc) { renderLive(); renderHero(); renderUpcoming(); } }, 60000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 
-(async () => {
-  try { await loadAll(); } catch (e) { S.online = false; renderLive(); $("#list").innerHTML = `<div class="empty">暂时连不上服务器：${esc(e.message)}</div>`; }
+async function start() {
+  try { await loadAll(); }
+  catch (e) {
+    S.online = false; renderLive();
+    if (e instanceof NeedKey) { $("#list").innerHTML = `<div class="empty">需要查看密钥才能看到清单</div>`; if (S.viewKey) { localStorage.removeItem("todoViewKey"); S.viewKey = ""; askViewKey(true); } else askViewKey(false); return; }
+    $("#list").innerHTML = `<div class="empty">暂时连不上服务器：${esc(e.message)}</div>`;
+  }
   if (S.token) { if (await checkToken(S.token)) setToken(S.token); else setToken(""); }
-})();
+}
+start();
 </script>
 </body>
 </html>
