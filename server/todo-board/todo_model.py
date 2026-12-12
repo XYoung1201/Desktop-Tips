@@ -116,6 +116,15 @@ def _strip_flags(body: str, L: dict, allow_ok: bool, allow_due: bool, allow_fold
             body, hit = _strip_token(body, "_CD")
             if hit:
                 L["cd"] = True; changed = True; continue
+            body, hit = _strip_token(body, "_DATE")
+            if hit:
+                L["show_date"] = True; changed = True; continue
+        if allow_due and not L["repeat"] and L["due"] is None:
+            tok, rest = _last_tok(body)
+            if tok.startswith("_EVERY="):
+                v = parse_span(tok[7:])
+                if v:
+                    L["repeat"] = v; body = rest; changed = True; continue
         if allow_due and not L["paused"] and L["due"] is None:
             tok, rest = _last_tok(body)
             if tok.startswith("_PAUSE="):
@@ -136,14 +145,16 @@ def _strip_flags(body: str, L: dict, allow_ok: bool, allow_due: bool, allow_fold
                 tmp = rest
             tmp, due = _strip_due(tmp)
             if due is not None:
-                L["due"] = due; L["repeat"] = rep or 0
+                L["due"] = due
+                if rep:
+                    L["repeat"] = rep
                 body = tmp; changed = True; continue
     return body
 
 
 def parse_line(raw: str) -> dict:
     L = {"kind": "blank", "text": "", "ok": False, "hide": False, "fold": False, "show": False,
-         "level": 0, "due": None, "repeat": 0, "cd": False, "paused": False, "pause_left": 0}
+         "level": 0, "due": None, "repeat": 0, "cd": False, "paused": False, "pause_left": 0, "show_date": False}
     s = raw.rstrip()
     t = s.lstrip(" \t")
     if not t:
@@ -354,6 +365,11 @@ def diff_events(old_text: str, new_text: str, ts: int, rev: int, src: str) -> li
                     ev.append(_ev(ts, rev, src, "cycle", n, due=n["due"], prev_due=o["due"], repeat=rep))
                 else:
                     ev.append(_ev(ts, rev, src, "due_change", n, due=n["due"], prev_due=o["due"]))
+        if o["repeat"] != n["repeat"]:
+            if n["repeat"]:
+                ev.append(_ev(ts, rev, src, "every_set", n, repeat=n["repeat"]))
+            else:
+                ev.append(_ev(ts, rev, src, "every_clear", n, repeat=o["repeat"]))
         if o["hide"] != n["hide"]:
             ev.append(_ev(ts, rev, src, "hide" if n["hide"] else "unhide", n))
     return ev

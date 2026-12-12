@@ -501,7 +501,8 @@ function parseRepeat(tok) {
 }
 function spanText(s) { s = Math.max(1, s); const d = Math.floor(s / DAY), h = Math.floor(s % DAY / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (d ? d + "d" : "") + (h ? h + "h" : "") + (m ? m + "m" : "") + (x ? x + "s" : ""); }
 function repText(r) { return r % DAY === 0 ? r / DAY + "d" : r % 3600 === 0 ? r / 3600 + "h" : r % 60 === 0 ? r / 60 + "m" : r + "s"; }
-function repLabel(r) { return r % DAY === 0 ? (r === DAY ? "每天" : `每 ${r / DAY} 天`) : r % 3600 === 0 ? (r === 3600 ? "每小时" : `每 ${r / 3600} 小时`) : r % 60 === 0 ? `每 ${r / 60} 分钟` : `每 ${r} 秒`; }
+function repSpan(r) { return r % DAY === 0 ? `${r / DAY} 天` : r % 3600 === 0 ? `${r / 3600} 小时` : r % 60 === 0 ? `${r / 60} 分钟` : `${r} 秒`; }
+function repLabel(r, L) { return L && (L.cd || L.kind === "countdown") ? `周期 ${repSpan(r)}` : `每 ${repSpan(r)} 提醒`; }
 
 function stripTok(s, tok) { s = s.replace(/\s+$/, ""); return s.endsWith(tok) ? [s.slice(0, -tok.length).replace(/\s+$/, ""), true] : [s, false]; }
 function lastTok(s) { s = s.replace(/\s+$/, ""); const i = Math.max(s.lastIndexOf(" "), s.lastIndexOf("\t")); return i >= 0 ? [s.slice(i + 1), s.slice(0, i).replace(/\s+$/, "")] : [s, ""]; }
@@ -519,6 +520,11 @@ function stripFlags(body, L, allowOk, allowDue, allowFold) {
     if (allowOk) { [body, hit] = stripTok(body, "_SHOW"); if (hit) { L.show = ch = true; continue; } }
     if (allowFold) { [body, hit] = stripTok(body, "_FOLD"); if (hit) { L.fold = ch = true; continue; } }
     if (allowDue) { [body, hit] = stripTok(body, "_CD"); if (hit) { L.cd = ch = true; continue; } }
+    if (allowDue) { [body, hit] = stripTok(body, "_DATE"); if (hit) { L.showDate = ch = true; continue; } }
+    if (allowDue && !L.repeat && L.due == null) {
+      const [tok, rest] = lastTok(body);
+      if (tok.startsWith("_EVERY=")) { const v = parseSpan(tok.slice(7)); if (v) { L.repeat = v; body = rest; ch = true; continue; } }
+    }
     if (allowDue && !L.paused && L.due == null) {
       const [tok, rest] = lastTok(body);
       if (tok.startsWith("_PAUSE=")) { const v = parseSpan(tok.slice(7)); if (v) { L.paused = L.cd = true; L.pauseLeft = v; body = rest; ch = true; continue; } }
@@ -527,13 +533,13 @@ function stripFlags(body, L, allowOk, allowDue, allowFold) {
     if (allowDue && L.due == null && !L.paused) {
       let tmp = body; const [tok, rest] = lastTok(tmp); const rep = parseRepeat(tok); if (rep) tmp = rest;
       let due; [tmp, due] = stripDue(tmp);
-      if (due !== null) { L.due = due; L.repeat = rep || 0; body = tmp; ch = true; continue; }
+      if (due !== null) { L.due = due; if (rep) L.repeat = rep; body = tmp; ch = true; continue; }
     }
   }
   return body;
 }
 function parseLine(raw) {
-  const L = { kind: "blank", lead: "", text: "", ok: false, hide: false, fold: false, show: false, level: 0, due: null, repeat: 0, cd: false, paused: false, pauseLeft: 0 };
+  const L = { kind: "blank", lead: "", text: "", ok: false, hide: false, fold: false, show: false, level: 0, due: null, repeat: 0, cd: false, paused: false, pauseLeft: 0, showDate: false };
   const s = raw.replace(/\s+$/, ""); const b = s.length - s.replace(/^[ \t]+/, "").length;
   const indent = s.slice(0, b), t = s.slice(b);
   if (!t) return L;
@@ -565,15 +571,17 @@ function formatLine(L) {
   if (L.kind === "heading" || L.kind === "meta") return s + (L.hide ? " _HIDE" : "");
   if (L.kind === "group") return s + (L.hide ? " _HIDE" : "") + (L.fold ? " _FOLD" : "");
   let marker = false;
-  if (L.paused) { if (L.repeat > 0) s += " /" + repText(L.repeat); s += " _PAUSE=" + spanText(L.pauseLeft); marker = true; }
+  // 与 DesktopTip.cpp 的 FormatLine 完全一致：@截止 _EVERY= _CD _DATE _HIDE _SHOW _OK
+  if (L.paused) { if (L.repeat > 0) s += " _EVERY=" + repText(L.repeat); s += " _PAUSE=" + spanText(L.pauseLeft); marker = true; }
   else {
     if (L.due != null) { s += " @" + fmtDue(L.due); marker = true; }
-    if (L.due != null && L.repeat > 0) s += " /" + repText(L.repeat);
+    if (L.due != null && L.repeat > 0) s += " _EVERY=" + repText(L.repeat);
     if (L.due != null && L.cd && L.kind === "todo") s += " _CD";
   }
+  if (L.showDate && (L.due != null || L.paused)) { s += " _DATE"; marker = true; }
   if (L.hide) { s += " _HIDE"; marker = true; }
   if (L.show) { s += " _SHOW"; marker = true; }
-  if (L.ok) s += " _OK";
+  if (L.ok) s += marker ? " _OK" : "_OK";
   return s;
 }
 const PH = {
@@ -833,15 +841,18 @@ function dueSnap(L, T) {
   const setAt = dueMetaFor(L);
   let frac = null;
   if (setAt && L.due > setAt) frac = Math.max(0, Math.min(1, left / (L.due - setAt)));
-  if (left < 0) return { cls: "over", text: "逾期 " + fmtSpan(-left, true), abs: fmtWhen(L.due, T), frac: 1 };
-  return { cls: left < 3600 * 24 ? "soon" : "", text: left < DAY ? fmtSpan(left) : fmtSpan(left, true), abs: fmtWhen(L.due, T), frac };
+  const rel = left < 0 ? "逾期 " + fmtSpan(-left, true) : left < DAY ? fmtSpan(left) : fmtSpan(left, true);
+  const abs = fmtWhen(L.due, T);
+  // 默认显示剩余时间；带 _DATE 的显示截止日期（与桌面卡片一致），另一种写在旁边的小字里
+  const [text, other] = L.showDate ? [abs, rel] : [rel, abs];
+  return { cls: left < 0 ? "over" : left < 3600 * 24 ? "soon" : "", text, abs: other, frac: left < 0 ? 1 : frac };
 }
 function pillHTML(L, T) {
   const d = dueSnap(L, T); if (!d) return "";
   const col = d.cls === "over" ? "var(--crit)" : d.cls === "soon" ? "var(--warn)" : d.cls === "paused" ? "var(--ink-4)" : "var(--accent)";
   const r = d.frac == null ? `<svg viewBox="0 0 18 18">${d.cls === "paused" ? `<g transform="translate(3 3) scale(.5)" style="stroke:${col};fill:none;stroke-width:2.6"><path d="M9 6v12M15 6v12"/></g>` : ring(9, 9, 6.5, 2.4, 1, col)}</svg>`
     : `<svg viewBox="0 0 18 18">${ring(9, 9, 6.5, 2.4, d.frac, col)}</svg>`;
-  return `<span class="pill ${d.cls}" data-due="${L.line}" title="${d.abs ? "截止 " + esc(d.abs) : ""}">${r}<span class="num">${esc(d.text)}</span>${d.abs && !L.ok ? `<span class="lab" style="color:var(--ink-3)">· ${esc(d.abs)}</span>` : ""}</span>`;
+  return `<span class="pill ${d.cls}" data-due="${L.line}" title="截止 ${L.due != null ? esc(fmtDue(L.due)) : ""}">${r}<span class="num">${esc(d.text)}</span>${d.abs && !L.ok ? `<span class="lab" style="color:var(--ink-3)">· ${esc(d.abs)}</span>` : ""}</span>`;
 }
 function itemVisible(L) {
   if (!S.showHidden && (L.hide || L.groupHidden) && !L.show) return false;
@@ -853,7 +864,7 @@ function itemVisible(L) {
 }
 function itemHTML(L, T) {
   const meta = [];
-  if (L.repeat) meta.push(`<span>${icon("cycle")} ${repLabel(L.repeat)}</span>`);
+  if (L.repeat) meta.push(`<span>${icon("cycle")} ${repLabel(L.repeat, L)}</span>`);
   if (L.hide || L.groupHidden) meta.push(`<span class="tag mute">桌面隐藏</span>`);
   if (L.show) meta.push(`<span class="tag mute">单独显示</span>`);
   if (L.kind === "countdown") meta.push(`<span class="tag mute">倒计时</span>`);
@@ -873,7 +884,7 @@ function renderList() {
     const d = dueSnap(L, T) || {}; const col = d.cls === "over" ? "var(--crit)" : d.cls === "soon" ? "var(--warn)" : d.cls === "paused" ? "var(--ink-4)" : "var(--accent)";
     return `<div class="cdcard" data-line="${L.line}"><svg width="40" height="40" viewBox="0 0 40 40">${ring(20, 20, 16, 4, L.paused ? (L.repeat ? Math.min(1, L.pauseLeft / L.repeat) : 1) : d.frac == null ? 1 : d.frac, col)}</svg>
       <div style="min-width:0;flex:1"><div class="nm">${esc(L.text)}</div><div class="tm num" data-cd="${L.line}">${L.paused ? fmtSpan(L.pauseLeft) : esc(d.text || "")}</div>
-      <div class="sm">${L.paused ? "已暂停" : esc(d.abs || "")}${L.repeat ? " · " + repLabel(L.repeat) : ""}</div></div>
+      <div class="sm">${L.paused ? "已暂停" : esc(d.abs || "")}${L.repeat ? " · " + repLabel(L.repeat, L) : ""}</div></div>
       ${S.editable ? `<button class="more" style="opacity:1" data-act="menu" aria-label="更多">${icon("dots")}</button>` : ""}</div>`;
   }).join("")}</div>` : "";
 
@@ -912,7 +923,7 @@ function renderUpcoming() {
   $("#upcoming").innerHTML = list.length ? list.map(L => {
     const over = L.due < T;
     return `<li class="${over ? "over" : ""}" style="--c:${groupColor(L.group)}"><div class="w">${fmtWhen(L.due, T)} · <span class="num">${over ? "逾期 " + fmtSpan(T - L.due, true) : "还有 " + fmtSpan(L.due - T, true)}</span></div>
-      <div class="n">${esc(L.text)}</div><div class="g">${esc(L.group || (L.kind === "countdown" ? "倒计时" : "未分组"))}${L.repeat ? " · " + repLabel(L.repeat) : ""}</div></li>`;
+      <div class="n">${esc(L.text)}</div><div class="g">${esc(L.group || (L.kind === "countdown" ? "倒计时" : "未分组"))}${L.repeat ? " · " + repLabel(L.repeat, L) : ""}</div></li>`;
   }).join("") : `<div class="empty" style="padding:16px">未来两周没有截止的事项</div>`;
 }
 
@@ -1029,9 +1040,9 @@ function barPath(x, y, w, h, r) { if (h <= 0) return ""; r = Math.min(r, w / 2, 
 /* 动态 */
 const EV = {
   complete: ["check", "完成"], add: ["plus", "新增"], delete: ["trash", "删除"], rename: ["edit", "改名"],
-  due_set: ["clock", "设定截止"], due_change: ["clock", "调整截止"], due_clear: ["x", "取消截止"], cycle: ["cycle", "周期顺延"],
+  due_set: ["clock", "设定截止"], due_change: ["clock", "调整截止"], due_clear: ["x", "取消截止"], cycle: ["cycle", "按周期顺延"],
   pause: ["pause", "暂停倒计时"], resume: ["play", "继续倒计时"], hide: ["eyeoff", "在桌面隐藏"], unhide: ["eye", "取消隐藏"],
-  move: ["move", "移动"], reopen: ["undo", "重新打开"], group_add: ["folder", "新建分组"], group_del: ["folder", "删除分组"], import: ["flag", "开始记录"],
+  move: ["move", "移动"], every_set: ["cycle", "设定周期"], every_clear: ["x", "停止周期提醒"], reopen: ["undo", "重新打开"], group_add: ["folder", "新建分组"], group_del: ["folder", "删除分组"], import: ["flag", "开始记录"],
 };
 const KEY_TYPES = new Set(["complete", "add", "delete", "rename", "due_set", "due_change", "due_clear", "reopen", "group_add", "group_del", "move", "import"]);
 function renderFeed() {
@@ -1055,6 +1066,7 @@ function renderFeed() {
     else if (e.type === "rename") a = `${lab}：<s>${esc(e.prev)}</s> → ${esc(e.text)}`;
     else if (e.type === "move") a = `${lab}「${esc(e.text)}」到 ${esc(e.group || "未分组")}`;
     else if (e.type === "due_set" || e.type === "due_change" || e.type === "cycle") a = `${lab}「${esc(e.text)}」→ ${fmtWhen(e.due, T)}`;
+    else if (e.type === "every_set" || e.type === "every_clear") a = `${lab}「${esc(e.text)}」· ${repSpan(e.repeat || 0)}`;
     else if (e.type === "pause") a = `${lab}「${esc(e.text)}」· 剩余 ${fmtSpan(e.left || 0, true)}`;
     else a = `${lab}「${esc(e.text)}」`;
     const b = [];
@@ -1188,7 +1200,8 @@ function openMenu(anchor, line) {
     ["edit", "改名…", () => promptText("修改任务", L.text, v => editLine(line, x => { x.text = v; }, "已改名"))],
     ["clock", L.due != null || L.paused ? "修改截止时间…" : "设置截止时间…", () => promptDue(line, L)],
   ];
-  if (L.due != null && L.cd) items.push(["pause", "暂停倒计时", () => editLine(line, x => { x.pauseLeft = Math.max(1, x.due - now()); x.paused = true; x.due = null; }, "已暂停")]);
+  if (L.due != null || L.paused) items.push([L.showDate ? "clock" : "flag", L.showDate ? "改为显示剩余时间" : "改为显示截止日期", () => editLine(line, x => { x.showDate = !x.showDate; }, "显示方式已切换")]);
+  if (L.due != null && (L.cd || L.kind === "countdown")) items.push(["pause", "暂停倒计时", () => editLine(line, x => { x.pauseLeft = Math.max(1, x.due - now()); x.paused = true; x.due = null; }, "已暂停")]);
   if (L.paused) items.push(["play", "继续倒计时", () => editLine(line, x => { x.due = now() + x.pauseLeft; x.paused = false; x.pauseLeft = 0; }, "已继续")]);
   if (L.due != null || L.paused) items.push(["x", "取消截止时间", () => editLine(line, x => { x.due = null; x.paused = false; x.cd = false; x.repeat = 0; }, "已取消截止时间")]);
   items.push(null, [L.hide ? "eye" : "eyeoff", L.hide ? "在桌面显示" : "在桌面隐藏", () => editLine(line, x => { x.hide = !x.hide; }, L.hide ? "已取消隐藏" : "已在桌面隐藏")]);
@@ -1226,7 +1239,7 @@ function promptDue(line, L) {
   modal(`<h4>截止时间</h4><p>「${esc(L.text)}」· 按东八区时间</p>
     <div class="quick">${[["1 小时后", T + 3600], ["今晚 22:00", (() => { const q = tparts(T); return cnEpoch(q.y, q.mo, q.d, 22); })()], ["明天 18:00", (() => { const q = tparts(T + DAY); return cnEpoch(q.y, q.mo, q.d, 18); })()], ["一周后", T + 7 * DAY]].map(([l, v]) => `<button class="btn" data-q="${v}">${l}</button>`).join("")}</div>
     <div class="f"><label>日期与时间</label><input class="inp" type="datetime-local" step="60" id="md" value="${p.y}-${pad(p.mo)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}"></div>
-    <div class="f"><label>到点后重复</label><select class="inp" id="mr"><option value="0">不重复</option>${[[1800, "每 30 分钟"], [3600, "每小时"], [DAY, "每天"], [7 * DAY, "每周"]].map(([v, l]) => `<option value="${v}" ${L.repeat === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    <div class="f"><label>周期（_EVERY）：固定日期为截止前每隔多久提醒，倒计时为到点后再计一轮的时长</label><select class="inp" id="mr"><option value="0">无</option>${[[1800, "30 分钟"], [3600, "1 小时"], [DAY, "1 天"], [7 * DAY, "1 周"], ...(L.repeat && ![1800, 3600, DAY, 7 * DAY].includes(L.repeat) ? [[L.repeat, repSpan(L.repeat)]] : [])].map(([v, l]) => `<option value="${v}" ${L.repeat === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
     <div class="act"><button class="btn" data-x>取消</button><button class="btn pri" data-ok>保存</button></div>`, m => {
     $$("[data-q]", m).forEach(b => b.onclick = () => { const q = tparts(+b.dataset.q); $("#md", m).value = `${q.y}-${pad(q.mo)}-${pad(q.d)}T${pad(q.h)}:${pad(q.mi)}`; });
     $("[data-x]", m).onclick = closeModal;
