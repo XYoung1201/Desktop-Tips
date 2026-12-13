@@ -2599,6 +2599,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         // 智能浮现 / 到点提醒统筹各标记：
         //   _OK 已完成、_PAUSE 倒计时已暂停 → 不提醒；
         //   _HIDE 隐藏（自身隐藏，或所在分组隐藏且自身没有 _SHOW）→ 不浮现、到点也不提醒（静默记为已提醒，重复项照常顺延）；
+        //     例外：_EVERY 周期提醒（截止前的、无截止日期的长期周期提醒）隐藏了也照常提醒；暂停（_PAUSE）的一律不提醒；
         //   _FOLD 只是收起显示，照常提醒。
         var nextDue = 0, openItems = false
         var groupHidden: [(level: Int, hidden: Bool)] = []
@@ -2630,7 +2631,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 if now - anchor >= L.repeatSec {
                     let p = anchor + (now - anchor) / L.repeatSec * L.repeatSec   // 最近一个已到的周期点
                     dueMeta[ci].setAt = p; metaChanged = true
-                    if now - p <= 60 && !hidden {
+                    if now - p <= 60 {                       // 隐藏的也提醒
                         fires.append((key, "周期提醒 · 每 " + formatSpanHuman(L.repeatSec), processPlaceholders(trimmed(L.text)), .cycle, 0, 0))
                     }
                 }
@@ -2641,7 +2642,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             if !L.ok && !hidden && L.due > now && (nextDue == 0 || L.due < nextDue) { nextDue = L.due }
             // 截止日期 + _EVERY：截止前按周期提醒（提醒时刻 = 截止 − k × 间隔，且晚于设定时刻）；
             // 每次提醒都要在 20 秒内点「继续提醒」，否则停止周期提醒。启动时错过超过 1 分钟的不补提醒。
-            if fixedDate && L.repeatSec > 0 && !L.ok && !hidden && L.due > now {
+            if fixedDate && L.repeatSec > 0 && !L.ok && L.due > now {   // 隐藏的也提醒
                 let k = (L.due - now + L.repeatSec - 1) / L.repeatSec
                 let p = L.due - k * L.repeatSec
                 if p > dueMeta[mi].setAt && now - p <= 60 && ui.lastPing[key] != p {

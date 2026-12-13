@@ -1887,6 +1887,7 @@ static void CheckDeadlines(HWND hwnd)
     // 智能浮现 / 到点提醒统筹各标记：
     //   _OK 已完成、_PAUSE 倒计时已暂停 → 不提醒；
     //   _HIDE 隐藏（自身隐藏，或所在分组隐藏且自身没有 _SHOW）→ 不浮现、到点也不提醒（静默记为已提醒，重复项照常顺延）；
+    //     例外：_EVERY 周期提醒（截止前的、无截止日期的长期周期提醒）隐藏了也照常提醒；暂停（_PAUSE）的一律不提醒；
     //   _FOLD 只是收起显示，照常提醒。
     long long nextDue = 0;
     bool openItems = false;
@@ -1925,7 +1926,7 @@ static void CheckDeadlines(HWND hwnd)
                 long long p = anchor + k * L.repeat;         // 最近一个已到的周期点
                 g_dueMeta[ci].setAt = p;
                 metaChanged = true;
-                if (now - p <= 60 && !hidden) {
+                if (now - p <= 60) {                         // 隐藏的也提醒
                     Fire f;
                     f.key = key;
                     f.title = L"周期提醒 · 每 " + FormatSpanHuman(L.repeat);
@@ -1941,7 +1942,7 @@ static void CheckDeadlines(HWND hwnd)
         if (!L.ok && !hidden && L.due > now && (nextDue == 0 || L.due < nextDue)) nextDue = L.due;
         // 截止日期 + _EVERY：截止前按周期提醒（提醒时刻 = 截止 − k × 间隔，且晚于设定时刻）；
         // 每次提醒都要在 20 秒内点「继续提醒」，否则停止周期提醒。启动时错过超过 1 分钟的不补提醒。
-        if (fixedDate && L.repeat > 0 && !L.ok && !hidden && L.due > now) {
+        if (fixedDate && L.repeat > 0 && !L.ok && L.due > now) {   // 隐藏的也提醒
             long long k = (L.due - now + L.repeat - 1) / L.repeat;
             long long p = L.due - k * L.repeat;
             if (p > g_dueMeta[mi].setAt && now - p <= 60 && g_lastPing[key] != p) {
