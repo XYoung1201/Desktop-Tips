@@ -32,8 +32,13 @@ import Foundation
         check(mirrorExpand(MirrorSource(title: "x", every: 30 * day, setAt: now), now: now) == [MirrorItem(title: "x")], "间隔超过窗口：保留一条")
         check(mirrorExpand(MirrorSource(title: "x", done: true, every: day, setAt: now), now: now) == [MirrorItem(title: "x", done: true)], "已完成不展开")
         check(mirrorExpand(MirrorSource(title: "x", every: day, paused: true), now: now).count == 1, "暂停不展开")
-        let dl = mirrorExpand(MirrorSource(title: "稿", due: now + 3 * day, every: day, setAt: now - 100), now: now)
-        check(dl.map { $0.due }.sorted() == [now + day, now + 2 * day, now + 3 * day], "截止前周期：到截止为止")
+        let e3 = mirrorExpand(MirrorSource(title: "稿", due: now + 3600, every: 3 * day), now: now)
+        check(e3.map { $0.due } == (0..<4).map { now + 3600 + $0 * 3 * day }, "截止时间 + 每 3 天：从截止起往后展开")
+        check(mirrorExpand(MirrorSource(title: "稿", due: now + 2 * day + 60, every: day), now: now).first!.due == now + 60, "截止前的周期点也包含（与桌面一致）")
+        check(mirrorExpand(MirrorSource(title: "稿", due: now - 60, every: 3 * day), now: now).first!.due == now - 60 + 3 * day, "截止已过：接着下一个周期点")
+        check(mirrorExpand(MirrorSource(title: "踏步", due: now + 60, every: day, countdown: true), now: now).count == 10, "每日倒计时展开")
+        check(mirrorExpand(MirrorSource(title: "喝水", due: now + 60, every: 3600, countdown: true), now: now) == [MirrorItem(title: "喝水", due: now + 60)], "每小时倒计时只放这一轮")
+        check(mirrorExpand(MirrorSource(title: "喝水", due: now - 60, every: 3600, countdown: true), now: now).isEmpty, "已到点的短倒计时不放")
 
         // 镜像：多余删除、缺少添加、被远端改过的还原
         let want = [MirrorItem(title: "A"), MirrorItem(title: "B", due: now + 500), MirrorItem(title: "C", done: true)]

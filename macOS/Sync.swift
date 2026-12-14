@@ -765,10 +765,16 @@ final class ReminderSync {
         for b in buckets {
             desired[b.name] = b.items.flatMap { it -> [MirrorItem] in
                 let L = parseLine(lines[it.line])
-                let key = itemKey(L), due = L.hasDue ? L.due : dueCycle
-                let setAt = meta.first { $0.due == due && $0.key == key }?.setAt ?? 0
+                let key = itemKey(L)
+                let setAt = meta.first { $0.due == dueCycle && $0.key == key }?.setAt ?? 0
                 return mirrorExpand(MirrorSource(title: it.text, done: it.done, due: it.due, every: L.repeatSec, paused: L.paused, setAt: setAt), now: now)
             }
+        }
+        // 独立倒计时（! 行）不属于任何分组：放进默认列表
+        for raw in lines {
+            let L = parseLine(raw), t = syncCleanText(L.text)
+            guard L.kind == .countdown, !t.isEmpty, !t.contains("{{") else { continue }
+            desired[c.syncList, default: []] += mirrorExpand(MirrorSource(title: t, done: L.ok, due: L.hasDue ? L.due : 0, every: L.repeatSec, paused: L.paused, countdown: true), now: now)
         }
         // 以前同步过、分组已改名或删除的列表：只收走本程序建的条目
         let known = Set(buckets.map { $0.name })
@@ -791,7 +797,7 @@ final class ReminderSync {
                 var items: [String: [EKReminder]] = [:]
                 if !cals.isEmpty { for r in apple.fetch(Array(cals.values)) { items[r.calendar?.title ?? "", default: []].append(r) } }
                 let systemDefault = apple.store.defaultCalendarForNewReminders()?.calendarIdentifier
-                var changed = false
+                var changed = false, emptied: [EKCalendar] = []
                 for name in names {
                     let want = desired[name] ?? []
                     if cals[name] == nil && !want.isEmpty {
@@ -808,6 +814,8 @@ final class ReminderSync {
                     let plan = planMirror(desired: want, remote: remote, now: now, dayStart: dayStart,
                                           sameDue: { syncSameDue(sideApple, $0, $1) }, canDelete: { !onlyMine || mine.contains($0) })
                     for k in plan.keep { record(k.item, k.id, sideApple, name) }
+                    // 分组已经没有了、列表里又只有本程序建的条目：清空后连列表一起删
+                    if !known.contains(name) && cal.calendarIdentifier != systemDefault && remote.allSatisfy({ mine.contains($0.id) }) { emptied.append(cal) }
                     for op in plan.ops {
                         do {
                             switch op {
@@ -830,6 +838,7 @@ final class ReminderSync {
                     }
                 }
                 if changed { do { try apple.store.commit() } catch { errors.append("保存提醒事项失败：\(error.localizedDescription)"); opFailed = true } }
+                if !opFailed { for cal in emptied { try? apple.store.removeCalendar(cal, commit: true) } }
             } else {
                 errors.append("没有「提醒事项」权限：请在 系统设置 → 隐私与安全性 → 提醒事项 中允许 DesktopTip"); opFailed = true
             }

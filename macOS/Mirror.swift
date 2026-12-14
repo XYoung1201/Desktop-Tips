@@ -12,7 +12,8 @@ struct MirrorSource {
     var due = 0            // 0 = 没有截止时间
     var every = 0          // _EVERY 间隔（秒），0 = 不是周期提醒
     var paused = false
-    var setAt = 0          // 周期锚点（无截止时间）/ 截止时间的设定时刻（有截止时间），来自 deadlines 文件；0 = 未知
+    var setAt = 0          // 无截止时间的周期提醒的锚点，来自 deadlines 文件；0 = 未知
+    var countdown = false  // 独立倒计时（! 行）
 }
 /// 远端应该有的一条
 struct MirrorItem: Equatable { var title: String; var done = false; var due = 0; var occurrence = false }
@@ -23,28 +24,23 @@ enum MirrorOp: Equatable {
     case delete(String)
 }
 
-/// 把一条待办展开成远端应有的条目。与 App 的提醒时刻一致：
-///   无截止时间的 _EVERY：锚点 + k × 间隔；有截止时间的 _EVERY：截止 − k × 间隔（晚于设定时刻），外加截止本身。
+/// 把一条待办 / 独立倒计时展开成远端应有的条目。周期提醒（_EVERY）的时刻 = 基准 + k × 间隔，
+/// 基准是截止时间，没有截止时间时是 deadlines 文件里的锚点，与桌面上的提醒同一节奏；取未来 days 天内的每一次。
+/// 独立倒计时到点后要在桌面上点「再计」才有下一轮，所以间隔不足一天的（如每小时喝水）只放正在走的这一轮，
+/// 免得手机昼夜不停地响。
 func mirrorExpand(_ s: MirrorSource, now: Int, days: Int = mirrorDays) -> [MirrorItem] {
     let base = MirrorItem(title: s.title, done: s.done, due: s.due)
+    if s.countdown {
+        if s.done || s.paused || s.due == 0 { return [] }
+        if s.every < 86400 { return s.due > now ? [base] : [] }
+    }
     guard s.every > 0, !s.done, !s.paused else { return [base] }
     let end = now + days * 86400
-    func occ(_ t: Int) -> MirrorItem { MirrorItem(title: s.title, due: t, occurrence: true) }
+    let origin = s.due > 0 ? s.due : (s.setAt > 0 && s.setAt <= now ? s.setAt : now)
+    var t = origin > now ? origin - (origin - now - 1) / s.every * s.every : origin + ((now - origin) / s.every + 1) * s.every
     var out: [MirrorItem] = []
-    if s.due == 0 {
-        let anchor = s.setAt > 0 && s.setAt <= now ? s.setAt : now
-        var t = anchor + ((now - anchor) / s.every + 1) * s.every
-        while t <= end && out.count < mirrorMaxPerItem { out.append(occ(t)); t += s.every }
-        return out.isEmpty ? [base] : out          // 间隔比窗口还长：保留一条不带时间的，免得从远端消失
-    }
-    out.append(base)
-    guard s.due > now else { return out }
-    var t = s.due - (s.due - now - 1) / s.every * s.every
-    while t < s.due && t <= end && out.count <= mirrorMaxPerItem {
-        if t > s.setAt { out.append(occ(t)) }
-        t += s.every
-    }
-    return out
+    while t <= end && out.count < mirrorMaxPerItem { out.append(MirrorItem(title: s.title, due: t, occurrence: true)); t += s.every }
+    return out.isEmpty ? [base] : out              // 间隔比窗口还长：保留一条，免得从远端消失
 }
 
 /// 让远端与 desired 完全一致。
