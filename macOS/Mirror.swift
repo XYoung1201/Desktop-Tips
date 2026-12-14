@@ -11,8 +11,8 @@ struct MirrorSource {
     var done = false
     var due = 0            // 0 = 没有截止时间
     var every = 0          // _EVERY 间隔（秒），0 = 不是周期提醒
-    var paused = false
-    var setAt = 0          // 无截止时间的周期提醒的锚点，来自 deadlines 文件；0 = 未知
+    var paused = false     // _PAUSE：只停周期提醒，截止时间照常
+    var start = 0          // ^开始时间：周期提醒从这里起算；0 = 没有（没有开始时间就没有周期提醒）
     var countdown = false  // 独立倒计时（! 行）
 }
 /// 远端应该有的一条
@@ -24,22 +24,18 @@ enum MirrorOp: Equatable {
     case delete(String)
 }
 
-/// 把一条待办 / 独立倒计时展开成远端应有的条目。周期提醒（_EVERY）的时刻 = 基准 + k × 间隔，
-/// 基准是截止时间，没有截止时间时是 deadlines 文件里的锚点，与桌面上的提醒同一节奏；取未来 days 天内的每一次。
-/// 独立倒计时到点后要在桌面上点「再计」才有下一轮，所以间隔不足一天的（如每小时喝水）只放正在走的这一轮，
-/// 免得手机昼夜不停地响。
+/// 把一条待办 / 独立倒计时展开成远端应有的条目。周期提醒（_EVERY）的时刻 = 开始时间 + k × 间隔，与桌面上的提醒同一节奏：
+/// 取未来 days 天内、且早于截止时间的每一次；有截止时间的另放一条截止提醒。暂停（_PAUSE）的只放截止提醒（没有截止时间的放一条不带时间的）。
 func mirrorExpand(_ s: MirrorSource, now: Int, days: Int = mirrorDays) -> [MirrorItem] {
     let base = MirrorItem(title: s.title, done: s.done, due: s.due)
-    if s.countdown {
-        if s.done || s.paused || s.due == 0 { return [] }
-        if s.every < 86400 { return s.due > now ? [base] : [] }
-    }
-    guard s.every > 0, !s.done, !s.paused else { return [base] }
-    let end = now + days * 86400
-    let origin = s.due > 0 ? s.due : (s.setAt > 0 && s.setAt <= now ? s.setAt : now)
-    var t = origin > now ? origin - (origin - now - 1) / s.every * s.every : origin + ((now - origin) / s.every + 1) * s.every
+    if s.countdown && (s.done || s.due == 0) { return [] }
+    guard s.every > 0, s.start > 0, !s.done, !s.paused else { return [base] }
+    var end = now + days * 86400
+    if s.due > 0 { end = min(end, s.due - 1) }
+    var t = s.start > now ? s.start : s.start + ((now - s.start) / s.every + 1) * s.every
     var out: [MirrorItem] = []
     while t <= end && out.count < mirrorMaxPerItem { out.append(MirrorItem(title: s.title, due: t, occurrence: true)); t += s.every }
+    if s.due > 0 { out.append(base) }              // 截止时间本身单独一条
     return out.isEmpty ? [base] : out              // 间隔比窗口还长：保留一条，免得从远端消失
 }
 
