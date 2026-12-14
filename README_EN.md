@@ -184,7 +184,11 @@ Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) ar
 
 ## Sync with Apple Reminders / Google Tasks
 
-All to-dos in the TODO file can be synced both ways with **Apple Reminders** and **Google Tasks** (Google Assistant / Calendar reminders now live in Google Tasks). Each top-level group maps to a list of the same name (`## Work` ↔ "Work"); to-dos outside any group map to the `DesktopTip` list:
+All to-dos in the TODO file can be synced with **Apple Reminders** and **Google Tasks** (Google Assistant / Calendar reminders now live in Google Tasks). Each top-level group maps to a list of the same name (`## Work` ↔ "Work"); to-dos outside any group map to the `DesktopTip` list.
+
+**On macOS sync is one-way by default (`SyncOneWay: 1`): the local TODO file is the source of truth** and is never rewritten. Items in those lists that the TODO file lacks are **deleted** (including ones created on the phone), missing ones are added, and changed ones are restored. `_EVERY=` reminders are expanded into individual reminders for the next 10 days (at most 240 per item) on a rolling basis, so the iPhone rings on time; ticking one occurrence on the phone affects only that occurrence. Standalone countdowns (`!`) go to the default list: periods of a day or more are expanded the same way, shorter ones only show the round in progress. When a group is renamed or removed, the items the app created in the old list are removed, and the list too once empty. Other lists without a matching group are left alone, only items created by the app are deleted from the system default list, and an empty TODO file skips the sync.
+
+Untick "单向同步（以本机为准）" in the sync menu for two-way merging (Google Tasks on Windows is always two-way). In two-way mode:
 
 - Create, rename, complete, set a deadline or delete on any side and the others follow;
 - Right-click a task → "删除任务" (or delete the line in the editor) and it is deleted in Reminders and Google Tasks too, and vice versa;
@@ -219,9 +223,9 @@ Sync state is kept in a `reminders` file next to the config; the Google credenti
 
 ## Web dashboard
 
-The whole TODO file can also sync both ways with a dashboard page on a server (default <https://hogn.top/todo/>). Anyone can view it; editing needs a token. It shows the live list with deadline rings, today's numbers and streaks, a year-long completion heatmap, 30-day completed / added rhythm, open backlog, a weekday × hour punch card, add-to-done lead times, a full change feed (completed, added, deleted, renamed, deadline set / changed, paused, hidden, moved — tagged Mac / Windows / web), a completion archive, and every version of the file with line diffs and one-click restore.
+The whole TODO file can also sync with a dashboard page on a server (default <https://hogn.top/todo/>). Anyone can view it; editing needs a token. It shows the live list with deadline rings, today's numbers and streaks, a year-long completion heatmap, 30-day completed / added rhythm, open backlog, a weekday × hour punch card, add-to-done lead times, a full change feed (completed, added, deleted, renamed, deadline set / changed, paused, hidden, moved — tagged Mac / Windows / web), a completion archive, and every version of the file with line diffs and one-click restore.
 
-Turn it on under right-click → **Sync → Sync settings…** (dashboard URL + token), then tick **Sync → Sync to web dashboard**. Local changes upload within seconds; web edits are pulled every minute. The client keeps the last synced text and revision in the `board` file; the server does a line-level three-way merge, so edits from several machines and the web never overwrite each other. Server code: `server/todo-board/` (Python 3 standard library only).
+Turn it on under right-click → **Sync → Sync settings…** (dashboard URL + token), then tick **Sync → Sync to web dashboard**. Local changes upload within seconds. With `SyncOneWay: 1` (default) the dashboard always mirrors the local file and is read-only; with `0`, web edits are pulled every minute: the client keeps the last synced text and revision in the `board` file; the server does a line-level three-way merge, so edits from several machines and the web never overwrite each other. Server code: `server/todo-board/` (Python 3 standard library only).
 
 ## Configuration
 
@@ -250,6 +254,7 @@ The config file is `key: value` per line, written automatically; manual edits ta
 | `SyncList` | List for to-dos outside any group (each `##` group maps to a same-named list) | `DesktopTip` |
 | `SyncEvery` | Auto-sync interval (minutes) | `5` |
 | `GoogleClientId` / `GoogleClientSecret` | Your own Google OAuth desktop client | empty |
+| `SyncOneWay` | One-way sync: the local TODO file wins, Reminders (macOS) and the dashboard mirror it; `0` = two-way merge | `1` |
 | `BoardSync` | Sync with the web dashboard | `0` |
 | `BoardURL` | Dashboard URL | `https://hogn.top/todo` |
 | `BoardToken` | Dashboard write token | empty |

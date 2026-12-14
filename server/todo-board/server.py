@@ -6,8 +6,9 @@
   GET  /api/events        全部变更事件（完成、新增、删除、改名、截止时间…）
   GET  /api/versions      版本列表；GET /api/version?rev=N 某个版本的全文
   GET  /api/auth          校验令牌
-  POST /api/sync          （需令牌）设备 / 网页提交：{base_rev, text|null, device, deadlines?}
+  POST /api/sync          （需令牌）设备 / 网页提交：{base_rev, text|null, device, deadlines?, mirror?}
                           服务器按 base_rev 做三方合并，返回 {rev, text}
+                          mirror:true = 该设备是单向同步（以本机为准）：看板变为只读，网页提交返回 409
 
 读取公开；写入需要 Authorization: Bearer <令牌>（令牌在数据目录的 token 文件里）。
 数据目录默认 /var/lib/todo-board，可用环境变量 TODO_BOARD_DATA 修改；端口 TODO_BOARD_PORT（默认 18977）。
@@ -34,6 +35,8 @@ DATA = Path(os.environ.get("TODO_BOARD_DATA", "/var/lib/todo-board"))
 PORT = int(os.environ.get("TODO_BOARD_PORT", "18977"))
 HOST = os.environ.get("TODO_BOARD_HOST", "127.0.0.1")
 MAX_BODY = 4 * 1024 * 1024
+
+MIRROR_TTL = 30 * 86400      # 单向同步的设备超过这么久没来，就恢复网页编辑
 
 LOCK = threading.Lock()
 
@@ -66,6 +69,7 @@ class Store:
         self.vindex_p = root / "versions.jsonl"
         self.meta_p = root / "meta.json"
         self.token_p = root / "token"
+        self.mirror_p = root / "mirror.json"
         if not self.token_p.exists():
             self.token_p.write_text(secrets.token_urlsafe(24) + "\n", "utf-8")
             os.chmod(self.token_p, 0o600)
@@ -115,6 +119,24 @@ class Store:
         m = self.meta()
         m[device] = {"deadlines": deadlines[:200000], "ts": int(time.time())}
         _write_atomic(self.meta_p, json.dumps(m, ensure_ascii=False))
+
+    # --- 单向同步标记（按设备记录）
+    def save_mirror(self, device: str, on):
+        if not isinstance(on, bool):
+            return                              # 旧版客户端 / 网页不带这个字段
+        m = _read_json(self.mirror_p, {})
+        now = int(time.time())
+        if on and now - m.get(device, 0) > 3600:
+            m[device] = now
+        elif not on and device in m:
+            del m[device]
+        else:
+            return
+        _write_atomic(self.mirror_p, json.dumps(m, ensure_ascii=False))
+
+    def mirrored(self) -> bool:
+        now = time.time()
+        return any(now - ts < MIRROR_TTL for ts in _read_json(self.mirror_p, {}).values())
 
     def due_meta(self) -> list[dict]:
         """各设备 deadlines 文件合并：key + due → 设定时刻（取最早）。"""
@@ -240,9 +262,10 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 st = dict(STORE.state)
                 if q.get("rev") and q["rev"][0] == str(st["rev"]):
-                    return self._json({"rev": st["rev"], "same": True})
+                    return self._json({"rev": st["rev"], "same": True, "mirror": STORE.mirrored()})
                 st["text"] = STORE.text() or ""
                 st["dues"] = STORE.due_meta()
+                st["mirror"] = STORE.mirrored()
             st["now"] = int(time.time())
             return self._json(st)
         if path == "/api/events":
@@ -288,6 +311,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._json({"error": "请求格式不对"}, 400)
         with LOCK:
+            if src == "web" and text is not None and STORE.mirrored():
+                return self._json({"error": "单向同步中：内容以电脑上的 DesktopTip 为准，网页只读"}, 409)
+            if src != "web":
+                STORE.save_mirror(src, body.get("mirror"))
             STORE.save_meta(src, deadlines)
             rev, t, merged = STORE.sync(base_rev, text, src)
         return self._json({"rev": rev, "text": t, "merged": merged})

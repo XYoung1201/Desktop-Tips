@@ -91,6 +91,7 @@ using namespace std::chrono;
 #define ID_SYNC_SETTINGS 305
 #define ID_BOARD_TOGGLE 306
 #define ID_BOARD_OPEN 307
+#define ID_SYNC_ONEWAY 308
 #define ID_TASK_DELETE 120        // 删除任务（会同步删除提醒事项 / Google Tasks 中的对应条目）
 
 #define ID_TASK_CD_FIRST 101      // 101..108 = 快速倒计时（换算成截止时间）
@@ -185,6 +186,7 @@ static std::string g_googleClientSecret;        // 配置键 GoogleClientSecret
 static std::mutex g_syncFileMutex;              // 同步线程写 TODO 文件时与界面线程互斥
 // 网页看板（服务器上的待办记录与分析页面，与 TODO 文件双向同步）
 static bool g_boardSync = false;                // 配置键 BoardSync
+static bool g_syncOneWay = true;                // 配置键 SyncOneWay：看板单向同步，以本机 TODO 为准
 static std::string g_boardUrl = "https://hogn.top/todo";   // 配置键 BoardURL
 static std::string g_boardToken;                // 配置键 BoardToken（写入令牌）
 static bool SyncEnabled();
@@ -3185,6 +3187,7 @@ void confWrite() {
     ofs << "SyncEvery: " << g_syncEvery << std::endl;
     ofs << "GoogleClientId: " << g_googleClientId << std::endl;
     ofs << "GoogleClientSecret: " << g_googleClientSecret << std::endl;
+    ofs << "SyncOneWay: " << (g_syncOneWay ? 1 : 0) << std::endl;
     ofs << "BoardSync: " << (g_boardSync ? 1 : 0) << std::endl;
     ofs << "BoardURL: " << g_boardUrl << std::endl;
     ofs << "BoardToken: " << g_boardToken << std::endl;
@@ -5017,6 +5020,41 @@ static bool SplitBoardUrl(const std::string& url, std::wstring& host, std::strin
 
 struct BoardJob { std::string todoPath, url, token; };
 
+// 单向：取看板当前版本，与本机不同就以它为基准提交本机全文（基准 = 最新版，服务器不会合并，直接采用）。从不改写本地文件
+static std::wstring RunBoardMirror(const BoardJob& job)
+{
+    std::wstring host; std::string prefix;
+    if (!SplitBoardUrl(job.url, host, prefix)) return L"网页看板地址应以 https:// 开头";
+    std::string local, deadlines;
+    {
+        std::ifstream f(job.todoPath, std::ios::binary);
+        if (!f.is_open()) return L"读不到 TODO 文件";
+        local = BoardNormalize(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
+    }
+    if (local.find_first_not_of(" \t\n") == std::string::npos) return L"TODO 文件是空的，已跳过同步";
+    {
+        std::ifstream f(DUES_PATH, std::ios::binary);
+        if (f.is_open()) deadlines.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    std::wstring h = L"Authorization: Bearer " + SyncU2W(job.token) + L"\r\nContent-Type: application/json; charset=utf-8\r\n";
+    long long rev = 0; std::string remote; bool fetched = false;
+    for (int i = 0; i < 4 && (!fetched || remote != local); ++i) {   // 第一次只取当前全文；期间又有人提交就以新版本为基准再来
+        std::string body = "{\"base_rev\":" + std::to_string(rev) + ",\"device\":\"windows\",\"mirror\":true,\"text\":" +
+                           (fetched ? JQuote(local) : std::string("null")) + ",\"deadlines\":" + JQuote(WideToUtf8(DecodeAutoToUtf16(deadlines))) + "}";
+        HttpResult r = HttpsRequest(L"POST", host.c_str(), prefix + "/api/sync", h, body);
+        if (r.status == 401) return L"网页看板令牌无效";
+        if (r.status < 200 || r.status >= 300) return !r.error.empty() ? r.error : L"网页看板请求失败（HTTP " + std::to_wstring(r.status) + L"）";
+        JVal j = JParseAll(r.body);
+        const JVal* jr = j.get("rev");
+        const JVal* jt = j.get("text");
+        if (!jr || !jt || jt->t != JVal::STR) return L"网页看板返回的内容无法识别";
+        rev = (long long)jr->n; remote = jt->s; fetched = true;
+    }
+    if (remote != local) return L"网页看板暂时无法与本机一致，稍后重试";
+    SaveBoardState(rev, local);
+    return L"";
+}
+
 // 后台线程执行；返回错误说明（空 = 成功）。wrote = 是否改写了本地文件
 static std::wstring RunBoardSync(const BoardJob& job, bool& retry, bool& wrote)
 {
@@ -5038,7 +5076,7 @@ static std::wstring RunBoardSync(const BoardJob& job, bool& retry, bool& wrote)
         std::ifstream f(DUES_PATH, std::ios::binary);
         if (f.is_open()) deadlines.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     }
-    std::string body = "{\"base_rev\":" + std::to_string(rev) + ",\"device\":\"windows\",\"text\":" +
+    std::string body = "{\"base_rev\":" + std::to_string(rev) + ",\"device\":\"windows\",\"mirror\":false,\"text\":" +
                        (changed ? JQuote(local) : std::string("null")) + ",\"deadlines\":" + JQuote(WideToUtf8(DecodeAutoToUtf16(deadlines))) + "}";
     std::wstring h = L"Authorization: Bearer " + SyncU2W(job.token) + L"\r\nContent-Type: application/json; charset=utf-8\r\n";
     HttpResult r = HttpsRequest(L"POST", host.c_str(), prefix + "/api/sync", h, body);
@@ -5071,9 +5109,10 @@ static void BoardSyncNow(HWND hwnd)
     if (g_boardRunning) { g_boardPending = true; return; }
     g_boardRunning = true;
     BoardJob job{ TODO_PATH, g_boardUrl, g_boardToken };
-    std::thread([hwnd, job]() {
+    bool oneWay = g_syncOneWay;
+    std::thread([hwnd, job, oneWay]() {
         bool retry = false, wrote = false;
-        std::wstring err = RunBoardSync(job, retry, wrote);
+        std::wstring err = oneWay ? RunBoardMirror(job) : RunBoardSync(job, retry, wrote);
         PostMessageW(hwnd, WM_BOARD_DONE, (retry ? 1 : 0) | (wrote ? 2 : 0), (LPARAM)new std::wstring(err));
     }).detach();
 }
@@ -5148,6 +5187,10 @@ static bool HandleSyncCommand(HWND hwnd, int id)
         confWrite();
         BoardSyncNow(hwnd);
         return true;
+    case ID_SYNC_ONEWAY:
+        g_syncOneWay = !g_syncOneWay; confWrite();
+        BoardSyncNow(hwnd);
+        return true;
     case ID_BOARD_OPEN:
         ShellExecuteW(NULL, L"open", SyncU2W(g_boardUrl + "/").c_str(), NULL, NULL, SW_SHOWNORMAL);
         return true;
@@ -5184,6 +5227,7 @@ static void AppendSyncMenu(HMENU hMenu)
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"苹果提醒事项：请在 macOS 版中同步");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_boardSync ? MF_CHECKED : 0), ID_BOARD_TOGGLE, L"同步到网页看板");
+    AppendMenuW(m, MF_STRING | (g_syncOneWay ? MF_CHECKED : 0), ID_SYNC_ONEWAY, L"看板单向同步（以本机为准）");
     AppendMenuW(m, MF_STRING, ID_BOARD_OPEN, L"打开网页看板");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_SYNC_SETTINGS, L"同步设置…");
@@ -5923,6 +5967,9 @@ void readFromFile(int& x, int& y) {
         else if (line.find("SyncEvery:") == 0) {
             int v = std::atoi(line.substr(line.find(":") + 1).c_str());
             if (v > 0) g_syncEvery = (std::min)(1440, v);
+        }
+        else if (line.find("SyncOneWay:") == 0) {
+            g_syncOneWay = (std::atoi(line.substr(line.find(":") + 1).c_str()) != 0);
         }
         else if (line.find("BoardSync:") == 0) {
             g_boardSync = (std::atoi(line.substr(line.find(":") + 1).c_str()) != 0);

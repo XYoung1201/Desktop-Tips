@@ -43,6 +43,7 @@ struct Config {
     var syncGoogle = false       // 与 Google Tasks 同步
     var syncList = "DesktopTip"  // 不在分组里的待办对应的列表名（每个 ## 分组对应同名列表）
     var syncEvery = 5            // 自动同步间隔（分钟）
+    var syncOneWay = true        // 单向：以本机 TODO 为准，提醒事项 / 看板多删少补；false = 双向合并
     var googleClientId = ""
     var googleClientSecret = ""
     // 网页看板（见 Sync.swift 的 BoardSync）
@@ -93,6 +94,7 @@ struct Config {
             case "SyncGoogle": c.syncGoogle = n != 0
             case "SyncList": if !val.isEmpty { c.syncList = val }
             case "SyncEvery": c.syncEvery = max(1, min(1440, n))
+            case "SyncOneWay": c.syncOneWay = n != 0
             case "GoogleClientId": c.googleClientId = val
             case "GoogleClientSecret": c.googleClientSecret = val
             case "BoardSync": c.boardSync = n != 0
@@ -119,6 +121,7 @@ struct Config {
         out += "CompleteAction: \(completeAction)\n"
         out += "SyncApple: \(syncApple ? 1 : 0)\nSyncGoogle: \(syncGoogle ? 1 : 0)\nSyncList: \(syncList)\n"
         out += "SyncEvery: \(syncEvery)\nGoogleClientId: \(googleClientId)\nGoogleClientSecret: \(googleClientSecret)\n"
+        out += "SyncOneWay: \(syncOneWay ? 1 : 0)\n"
         out += "BoardSync: \(boardSync ? 1 : 0)\nBoardURL: \(boardURL)\nBoardToken: \(boardToken)\n"
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         try? out.write(to: configURL, atomically: true, encoding: .utf8)
@@ -2343,6 +2346,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         add(sync, bs.statusText, nil, enabled: false)
         add(sync, "立即同步", #selector(syncNowAction), enabled: (rs.enabled && !rs.running) || bs.enabled)
         sync.addItem(.separator())
+        add(sync, "单向同步（以本机为准）", #selector(toggleOneWay), checked: cfg.syncOneWay)
         add(sync, "同步苹果提醒事项", #selector(toggleSyncApple), checked: cfg.syncApple)
         add(sync, "同步 Google Tasks", #selector(toggleSyncGoogle), checked: cfg.syncGoogle && rs.googleSignedIn)
         if rs.googleSignedIn { add(sync, "退出 Google 登录", #selector(googleSignOut)) }
@@ -2380,6 +2384,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
     @objc func openBoard() {
         if let u = URL(string: cfg.boardURL + "/") { NSWorkspace.shared.open(u) }
+    }
+    @objc func toggleOneWay() {
+        cfg.syncOneWay.toggle(); saveConfig()
+        syncNowAction()
     }
     @objc func toggleSyncApple() {
         cfg.syncApple.toggle(); saveConfig()
