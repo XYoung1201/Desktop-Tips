@@ -159,11 +159,11 @@ Countdowns from older versions are converted to deadlines on startup; the old al
 
 | Mode | Behaviour |
 |---|---|
-| **Smart surfacing** (recommended, default for new installs) | Lives on the desktop and never covers your windows. It rises only when something matters: when a deadline enters the lead time (default 10 min) until it is handled or fires, and — if anything is open — for an 8-second glance every so often (default 45 min). While surfaced the card is **translucent, never takes focus and lets clicks pass through**; hovering makes it fainter, and holding Ctrl (⌘ on macOS) makes it solid and interactive. It stays down while a full-screen app or presentation is in front (expiry alerts excepted). |
+| **Smart surfacing** (default for new installs) | Lives on the desktop and never covers your windows. It rises only when something matters: when a deadline enters the lead time (default 10 min) until it is handled or fires, and — if anything is open — for an 8-second glance every so often (default 45 min). While surfaced the card is **translucent, never takes focus and lets clicks pass through**; hovering makes it fainter, and holding Ctrl (⌘ on macOS) makes it solid and interactive. It stays down while a full-screen app or presentation is in front (expiry alerts excepted). |
 | Attach to desktop | Always on the desktop layer, covered by normal windows; on Windows `Win+D` does not hide it. |
 | Always on top | Above all windows; optional "hide on hover" fades it and lets clicks through once the mouse has hovered for a set delay (default 1 s; immediately / 0.5 / 1 / 2 / 3 / 5 s). |
 
-Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) are in the display-mode submenu. Expiry alerts bring the card to the front in every mode.
+Lead time (30 s / 1 / 5 / 10 min / custom / off) and periodic glance (30 / 45 / 60 min / custom / off) are in the display-mode submenu. Custom durations accept `90s`, `2m`, `1h30m` (or Chinese units); a bare number means minutes. Expiry alerts bring the card to the front in every mode.
 
 **Pausing a countdown**: right-click a countdown → “暂停倒计时” pauses just that item; every other reminder keeps running. The line gets `_PAUSE=time-left` (e.g. `- Write report _PAUSE=25m30s`) instead of its `@deadline`, and its pill freezes with a pause symbol. “继续倒计时” (or a click on the pill) resumes it with the time that was left. Pausable items: standalone countdowns (`!` lines), tasks set from the “remaining time” page or a quick countdown (marked `_CD`). Tasks whose date was picked on the “deadline” page are **fixed dates**: they cannot be paused, only cleared (“取消截止日期”). The old global “pause reminders” is gone (`PauseUntil` in the config is ignored).
 
@@ -240,8 +240,8 @@ The config file is `key: value` per line, written automatically; manual edits ta
 | `BgAlpha` | Card opacity, 0–255 | `128` |
 | `FontFamily` | Font name | macOS `PingFang SC`; Windows `Microsoft YaHei UI` |
 | `DisplayMode` | `0` desktop, `1` always on top, `2` smart surfacing | `2` for new installs; existing configs keep theirs |
-| `SurfaceLead` | Smart surfacing: minutes before a deadline to surface | `10` |
-| `SurfaceEvery` | Smart surfacing: glance interval in minutes, `0` off | `45` |
+| `SurfaceLeadSec` | Smart surfacing: seconds before a deadline to surface, `0` off (old minute key `SurfaceLead` still read) | `600` |
+| `SurfaceEverySec` | Smart surfacing: glance interval in seconds, `0` off (old minute key `SurfaceEvery` still read) | `2700` |
 | `CompleteAction` | After checking an item: `0` keep struck through, `1` hide (`_OK _HIDE`), `2` delete | `0` |
 | `HoverHide` | Hide on hover when always on top | `1` |
 | `HoverHideDelay` | How long the mouse must hover before hiding (ms), `0` = immediately | `1000` |

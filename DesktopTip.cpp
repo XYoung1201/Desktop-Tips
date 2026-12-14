@@ -71,8 +71,10 @@ using namespace std::chrono;
 #define ID_MODE_DESKTOP 14
 #define ID_MODE_TOPMOST 15
 #define ID_MODE_SMART 16
-#define ID_SURFACE_LEAD_FIRST 40   // 40..43：提前 5/10/15/30 分钟浮现
+#define ID_SURFACE_LEAD_FIRST 40   // 40..44：提前 30 秒 / 1 / 5 / 10 分钟浮现 / 关闭
 #define ID_SURFACE_EVERY_FIRST 45  // 45..48：每 30/45/60 分钟轻浮现一次 / 关闭
+#define ID_SURFACE_LEAD_CUSTOM 49  // 临近截止时浮现：自定义时长…
+#define ID_SURFACE_EVERY_CUSTOM 50 // 定时轻浮现：自定义时长…
 #define ID_FONT_SELECT 22
 #define ID_HOVER_HIDE 25
 // 悬停隐藏延时预设（201..206）
@@ -267,16 +269,16 @@ static const int HOVER_HIDE_POLL_MS = 30;
 static const int HOVER_HIDE_FADE_STEP = 64;   // 每次 tick 的 alpha 变化量（约 120ms 完成淡入/淡出）
 // 智能浮现（显示模式 2）：
 //   平时附着桌面，不打扰；有事时才以“半透明 + 鼠标穿透”的轻浮层浮到最上面：
-//     · 某项截止时间进入提前量（SurfaceLead 分钟）→ 浮现直到处理或到点（到点后走原有的醒目提醒）；
-//     · 每隔 SurfaceEvery 分钟（有未完成事项时）轻浮现 8 秒，扫一眼即沉回桌面。
+//     · 某项截止时间进入提前量（SurfaceLeadSec 秒，0 = 关闭）→ 浮现直到处理或到点（到点后走原有的醒目提醒）；
+//     · 每隔 SurfaceEverySec 秒（有未完成事项时）轻浮现 8 秒，扫一眼即沉回桌面。
 //   浮现时不抢焦点、不挡点击；鼠标移上去会更淡，按住 Ctrl 才变实、可勾选/拖动。
 //   前台是全屏程序或演示模式时不浮现（到点提醒除外）。
 // 悬停多久后才隐藏（配置键 HoverHideDelay，单位毫秒）；隐藏后鼠标离开卡片即恢复显示
 static int g_hoverHideDelayMs = 1000;
 static ULONGLONG g_hoverStartTick = 0;        // 本次悬停开始的时间（0 = 未在计时）
 static const int kHoverDelayPresetsMs[] = { 0, 500, 1000, 2000, 3000, 5000 };
-static int  g_surfaceLeadMin = 10;      // 配置键 SurfaceLead
-static int  g_surfaceEveryMin = 45;     // 配置键 SurfaceEvery，0 = 关闭定时轻浮现
+static int  g_surfaceLeadSec = 600;     // 配置键 SurfaceLeadSec（旧键 SurfaceLead 为分钟），0 = 关闭临近截止浮现
+static int  g_surfaceEverySec = 2700;   // 配置键 SurfaceEverySec（旧键 SurfaceEvery 为分钟），0 = 关闭定时轻浮现
 static bool g_peekActive = false;       // 当前是否浮在最上层（轻浮层）
 static bool g_peekGlance = false;       // true = 定时轻浮现（会自动沉回）
 static long long g_peekUntil = 0;
@@ -286,8 +288,8 @@ static bool g_hasOpenItems = false;
 static const int PEEK_ALPHA = 178;      // 轻浮层的整体不透明度
 static const int PEEK_HOVER_ALPHA = 46; // 鼠标停在轻浮层上时
 static const int PEEK_GLANCE_SEC = 8;
-static const int kSurfaceLeadOpts[] = { 5, 10, 15, 30 };
-static const int kSurfaceEveryOpts[] = { 30, 45, 60, 0 };
+static const int kSurfaceLeadOpts[] = { 30, 60, 300, 600, 0 };    // 秒；0 = 关闭
+static const int kSurfaceEveryOpts[] = { 1800, 2700, 3600, 0 };   // 秒；0 = 关闭
 // 暂停按条目进行：倒计时（独立倒计时 `!`、带 _CD 或重复间隔的任务）可暂停，
 //   暂停时把剩余时长写成行尾的 `_PAUSE=25m30s`（去掉 @截止时间），继续时按剩余时长重新算截止时间。
 //   固定截止日期的任务不能暂停，只能清除截止时间。旧版的全局「暂停提醒」（配置键 PauseUntil）已移除。
@@ -1807,11 +1809,11 @@ static void UpdatePeek(HWND hwnd)
     long long now = NowEpoch();
     if (g_lastGlance == 0) g_lastGlance = now;   // 启动后先等一个完整间隔
     bool busy = UserIsBusy();
-    bool upcoming = g_nextOpenDue > 0 && g_nextOpenDue - now <= (long long)g_surfaceLeadMin * 60;
+    bool upcoming = g_surfaceLeadSec > 0 && g_nextOpenDue > 0 && g_nextOpenDue - now <= (long long)g_surfaceLeadSec;
     bool glance = false;
     if (g_peekActive && g_peekGlance && now < g_peekUntil) glance = true;
-    else if (!g_peekActive && g_surfaceEveryMin > 0 && g_hasOpenItems
-             && now - g_lastGlance >= (long long)g_surfaceEveryMin * 60) {
+    else if (!g_peekActive && g_surfaceEverySec > 0 && g_hasOpenItems
+             && now - g_lastGlance >= (long long)g_surfaceEverySec) {
         g_lastGlance = now;
         if (!busy) { glance = true; g_peekUntil = now + PEEK_GLANCE_SEC; }
     }
@@ -2481,6 +2483,147 @@ static bool ShowDueDialog(HWND owner, DueDialogState& st)
     return st.accepted;
 }
 
+// ── 输入一段时长（菜单里的「自定义时长…」）──
+// 接受 30s / 2m / 1h30m / 1d，也接受中文单位：45秒、2分钟、1小时30分、1天；纯数字按分钟
+static bool ParseDurationInput(const std::wstring& raw, long long& out)
+{
+    std::wstring t;
+    for (wchar_t c : raw) {
+        if (c == L' ' || c == L'\t' || c == 0x3000) continue;
+        if (c >= L'０' && c <= L'９') c = (wchar_t)(L'0' + (c - L'０'));
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+        t += c;
+    }
+    static const std::pair<const wchar_t*, const wchar_t*> subs[] = {
+        { L"小时", L"h" }, { L"钟头", L"h" }, { L"分钟", L"m" }, { L"秒钟", L"s" }, { L"min", L"m" }, { L"sec", L"s" },
+        { L"天", L"d" }, { L"时", L"h" }, { L"分", L"m" }, { L"秒", L"s" } };
+    for (const auto& sb : subs) {
+        size_t pos;
+        while ((pos = t.find(sb.first)) != std::wstring::npos) t.replace(pos, wcslen(sb.first), sb.second);
+    }
+    if (t.empty()) return false;
+    if (t.find_first_not_of(L"0123456789") == std::wstring::npos) t += L"m";
+    return ParseSpanText(t, out);
+}
+
+struct SpanPromptState {
+    std::wstring title, hint, initial;
+    HWND edit = NULL;
+    HFONT font = NULL, fontSmall = NULL;
+    long long value = 0;
+    bool accepted = false;
+    double k = 1.0;
+};
+
+static LRESULT CALLBACK SpanPromptProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    SpanPromptState* s = (SpanPromptState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        s = (SpanPromptState*)((CREATESTRUCTW*)lParam)->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)s);
+        HINSTANCE hi = GetModuleHandle(NULL);
+        double k = s->k;
+        auto X = [k](int v) { return (int)(v * k + 0.5); };
+        auto mk = [&](DWORD ex, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, HFONT f) {
+            HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, X(x), X(y), X(w), X(h),
+                hwnd, (HMENU)(INT_PTR)id, hi, NULL);
+            SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
+            return c;
+        };
+        const int W = 360, P = 20;
+        mk(0, L"STATIC", s->hint.c_str(), SS_NOPREFIX, P, 16, W - 2 * P, 40, 0, s->fontSmall);
+        s->edit = mk(WS_EX_CLIENTEDGE, L"EDIT", s->initial.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, P, 60, W - 2 * P, 28, 100, s->font);
+        mk(0, L"BUTTON", L"确定", WS_TABSTOP | BS_DEFPUSHBUTTON, W - P - 2 * 88 - 10, 104, 88, 30, IDOK, s->font);
+        mk(0, L"BUTTON", L"取消", WS_TABSTOP, W - P - 88, 104, 88, 30, IDCANCEL, s->font);
+        SetFocus(s->edit);
+        SendMessageW(s->edit, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)wParam, TRANSPARENT);
+        SetTextColor((HDC)wParam, RGB(70, 76, 88));
+        return (LRESULT)GetStockObject(WHITE_BRUSH);
+    case WM_CTLCOLORBTN:
+        return (LRESULT)GetStockObject(WHITE_BRUSH);
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDOK) {
+            wchar_t buf[128] = { 0 };
+            GetWindowTextW(s->edit, buf, 128);
+            long long v = 0;
+            if (!ParseDurationInput(buf, v)) {
+                MessageBoxW(hwnd, L"没看懂这个时长。可以写 45秒、2分钟、1小时30分，或 90s、1h30m。", L"DesktopTip", MB_OK | MB_ICONINFORMATION);
+                SetFocus(s->edit);
+                return 0;
+            }
+            s->value = v;
+            s->accepted = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDCANCEL) { DestroyWindow(hwnd); return 0; }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static bool PromptSpanInput(HWND owner, const std::wstring& title, const std::wstring& hint, long long initial, long long& out)
+{
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW wc = { 0 };
+        wc.lpfnWndProc = SpanPromptProc;
+        wc.hInstance = GetModuleHandle(NULL);
+        wc.lpszClassName = L"DesktopTipSpanPrompt";
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+        wc.hIcon = LoadIcon(GetModuleHandle(NULL), MAKEINTRESOURCE(IDI_DESKTOPTIP));
+        RegisterClassW(&wc);
+        registered = true;
+    }
+    SpanPromptState st;
+    st.title = title;
+    st.hint = hint;
+    st.initial = FormatSpanHuman(initial);
+    HDC sdc = GetDC(NULL);
+    st.k = (std::max)(1.0, GetDeviceCaps(sdc, LOGPIXELSY) / 96.0);
+    ReleaseDC(NULL, sdc);
+    st.font = CreateFontW(-(int)(14 * st.k), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    st.fontSmall = CreateFontW(-(int)(12.5 * st.k), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    RECT rc = { 0, 0, (LONG)(360 * st.k), (LONG)(150 * st.k) };
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+    AdjustWindowRectEx(&rc, style, FALSE, ex);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    RECT wa;
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+    HWND dlg = CreateWindowExW(ex, L"DesktopTipSpanPrompt", title.c_str(), style,
+        wa.left + ((wa.right - wa.left) - w) / 2, wa.top + ((wa.bottom - wa.top) - h) / 2, w, h,
+        owner, NULL, GetModuleHandle(NULL), &st);
+    if (dlg) {
+        ShowWindow(dlg, SW_SHOW);
+        SetForegroundWindow(dlg);
+        if (owner) EnableWindow(owner, FALSE);
+        MSG msg;
+        BOOL gm = TRUE;
+        while (IsWindow(dlg) && (gm = GetMessageW(&msg, NULL, 0, 0)) > 0) {
+            if (!IsDialogMessageW(dlg, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if (owner) EnableWindow(owner, TRUE);
+        if (gm == 0) PostQuitMessage((int)msg.wParam);
+    }
+    DeleteObject(st.font);
+    DeleteObject(st.fontSmall);
+    if (st.accepted) out = st.value;
+    return st.accepted;
+}
+
 // 为任务 / 独立倒计时设定截止时间（对话框）
 static void PromptItemDue(HWND hwnd, int hint, const std::wstring& key)
 {
@@ -2950,23 +3093,40 @@ void ShowContextMenu(HWND hwnd, bool fromCard = false) {
     // ── 设置：显示方式 / 列表 / 外观 / 同步 / TODO 文件
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     HMENU hModeMenu = CreatePopupMenu();
-    AppendMenuW(hModeMenu, MF_STRING | (g_displayMode == 2 ? MF_CHECKED : MF_UNCHECKED), ID_MODE_SMART, L"智能浮现（推荐）");
+    AppendMenuW(hModeMenu, MF_STRING | (g_displayMode == 2 ? MF_CHECKED : MF_UNCHECKED), ID_MODE_SMART, L"智能浮现");
     AppendMenuW(hModeMenu, MF_STRING | (g_displayMode == 0 ? MF_CHECKED : MF_UNCHECKED), ID_MODE_DESKTOP, L"附着桌面");
     AppendMenuW(hModeMenu, MF_STRING | (g_displayMode == 1 ? MF_CHECKED : MF_UNCHECKED), ID_MODE_TOPMOST, L"始终置顶");
     AppendMenuW(hModeMenu, MF_SEPARATOR, 0, NULL);
     {
         UINT dis = g_displayMode == 2 ? 0 : MF_GRAYED;
+        // 预设 → 自定义时长… → 分隔 → 关闭；当前值不是预设时勾在「自定义（…）」上
         HMENU hLead = CreatePopupMenu();
+        bool leadPreset = false;
         for (int i = 0; i < 4; ++i) {
-            std::wstring t = L"提前 " + std::to_wstring(kSurfaceLeadOpts[i]) + L" 分钟";
-            AppendMenuW(hLead, MF_STRING | (g_surfaceLeadMin == kSurfaceLeadOpts[i] ? MF_CHECKED : 0), ID_SURFACE_LEAD_FIRST + i, t.c_str());
+            bool on = g_surfaceLeadSec == kSurfaceLeadOpts[i];
+            leadPreset |= on;
+            std::wstring t = L"提前 " + FormatSpanHuman(kSurfaceLeadOpts[i]);
+            AppendMenuW(hLead, MF_STRING | (on ? MF_CHECKED : 0), ID_SURFACE_LEAD_FIRST + i, t.c_str());
         }
+        bool leadCustom = !leadPreset && g_surfaceLeadSec > 0;
+        AppendMenuW(hLead, MF_STRING | (leadCustom ? MF_CHECKED : 0), ID_SURFACE_LEAD_CUSTOM,
+            leadCustom ? (L"自定义（提前 " + FormatSpanHuman(g_surfaceLeadSec) + L"）…").c_str() : L"自定义时长…");
+        AppendMenuW(hLead, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(hLead, MF_STRING | (g_surfaceLeadSec == 0 ? MF_CHECKED : 0), ID_SURFACE_LEAD_FIRST + 4, L"关闭");
         AppendMenuW(hModeMenu, MF_POPUP | dis, (UINT_PTR)hLead, L"临近截止时浮现");
         HMENU hEvery = CreatePopupMenu();
-        for (int i = 0; i < 4; ++i) {
-            std::wstring t = kSurfaceEveryOpts[i] ? (L"每 " + std::to_wstring(kSurfaceEveryOpts[i]) + L" 分钟") : std::wstring(L"关闭");
-            AppendMenuW(hEvery, MF_STRING | (g_surfaceEveryMin == kSurfaceEveryOpts[i] ? MF_CHECKED : 0), ID_SURFACE_EVERY_FIRST + i, t.c_str());
+        bool everyPreset = false;
+        for (int i = 0; i < 3; ++i) {
+            bool on = g_surfaceEverySec == kSurfaceEveryOpts[i];
+            everyPreset |= on;
+            std::wstring t = L"每 " + FormatSpanHuman(kSurfaceEveryOpts[i]);
+            AppendMenuW(hEvery, MF_STRING | (on ? MF_CHECKED : 0), ID_SURFACE_EVERY_FIRST + i, t.c_str());
         }
+        bool everyCustom = !everyPreset && g_surfaceEverySec > 0;
+        AppendMenuW(hEvery, MF_STRING | (everyCustom ? MF_CHECKED : 0), ID_SURFACE_EVERY_CUSTOM,
+            everyCustom ? (L"自定义（每 " + FormatSpanHuman(g_surfaceEverySec) + L"）…").c_str() : L"自定义时长…");
+        AppendMenuW(hEvery, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(hEvery, MF_STRING | (g_surfaceEverySec == 0 ? MF_CHECKED : 0), ID_SURFACE_EVERY_FIRST + 3, L"关闭");
         AppendMenuW(hModeMenu, MF_POPUP | dis, (UINT_PTR)hEvery, L"定时轻浮现");
     }
     AppendMenuW(hModeMenu, MF_STRING | (g_hoverHideEnabled ? MF_CHECKED : MF_UNCHECKED) | (g_displayMode == 1 ? 0 : MF_GRAYED),
@@ -3176,8 +3336,10 @@ void confWrite() {
     ofs << "CountdownRepeat: " << (g_countdownRepeatEnabled ? 1 : 0) << std::endl;
     ofs << "HoverHide: " << (g_hoverHideEnabled ? 1 : 0) << std::endl;
     ofs << "HoverHideDelay: " << g_hoverHideDelayMs << std::endl;
-    ofs << "SurfaceLead: " << g_surfaceLeadMin << std::endl;
-    ofs << "SurfaceEvery: " << g_surfaceEveryMin << std::endl;
+    ofs << "SurfaceLead: " << (g_surfaceLeadSec + 59) / 60 << std::endl;     // 旧版本读的分钟值
+    ofs << "SurfaceEvery: " << (g_surfaceEverySec + 59) / 60 << std::endl;
+    ofs << "SurfaceLeadSec: " << g_surfaceLeadSec << std::endl;
+    ofs << "SurfaceEverySec: " << g_surfaceEverySec << std::endl;
     ofs << "CompleteAction: " << g_completeAction << std::endl;
     ofs << "ShowHidden: " << (g_showHidden ? 1 : 0) << std::endl;
     ofs << "SinkCompleted: " << (g_sinkCompleted ? 1 : 0) << std::endl;
@@ -3583,7 +3745,7 @@ void RenderTip(HWND hwnd)
             r.pillExpired = rem <= 0;
             r.pillFrac = rem <= 0 ? 1.0 : (total > 0 ? Clamp01((double)rem / (double)total) : 1.0);
             r.pillTone = rem <= 0 ? 2 : ((rem <= 60 || (total > 0 && rem * 5 <= total)
-                || (g_displayMode == 2 && rem <= (long long)g_surfaceLeadMin * 60)) ? 1 : 0);
+                || (g_displayMode == 2 && rem <= (long long)g_surfaceLeadSec)) ? 1 : 0);
             r.pillLabel = dueLabel(r.due, r.showDate);
             g_hasDuePill = true;
         } else if (r.paused && !r.completed) {   // 暂停中的倒计时：显示剩余时长 + 暂停符号，进度环停在暂停处
@@ -5428,16 +5590,35 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             ApplyDisplayMode(hWnd, 2);
             UpdatePeek(hWnd);
         }
-        if (LOWORD(wParam) >= ID_SURFACE_LEAD_FIRST && LOWORD(wParam) < ID_SURFACE_LEAD_FIRST + 4) {
-            g_surfaceLeadMin = kSurfaceLeadOpts[LOWORD(wParam) - ID_SURFACE_LEAD_FIRST];
+        if (LOWORD(wParam) >= ID_SURFACE_LEAD_FIRST && LOWORD(wParam) < ID_SURFACE_LEAD_FIRST + 5) {
+            g_surfaceLeadSec = kSurfaceLeadOpts[LOWORD(wParam) - ID_SURFACE_LEAD_FIRST];
             confWrite();
             UpdatePeek(hWnd);
             RenderTip(hWnd);
         }
+        if (LOWORD(wParam) == ID_SURFACE_LEAD_CUSTOM) {
+            long long v = 0;
+            if (PromptSpanInput(hWnd, L"临近截止时浮现", L"截止前多久浮现？例如 45秒、2分钟、1小时（纯数字按分钟）",
+                    g_surfaceLeadSec > 0 ? g_surfaceLeadSec : 600, v)) {
+                g_surfaceLeadSec = (int)(std::min)(v, 30LL * 86400);
+                confWrite();
+                UpdatePeek(hWnd);
+                RenderTip(hWnd);
+            }
+        }
         if (LOWORD(wParam) >= ID_SURFACE_EVERY_FIRST && LOWORD(wParam) < ID_SURFACE_EVERY_FIRST + 4) {
-            g_surfaceEveryMin = kSurfaceEveryOpts[LOWORD(wParam) - ID_SURFACE_EVERY_FIRST];
+            g_surfaceEverySec = kSurfaceEveryOpts[LOWORD(wParam) - ID_SURFACE_EVERY_FIRST];
             g_lastGlance = NowEpoch();
             confWrite();
+        }
+        if (LOWORD(wParam) == ID_SURFACE_EVERY_CUSTOM) {
+            long long v = 0;
+            if (PromptSpanInput(hWnd, L"定时轻浮现", L"每隔多久轻浮现一次？例如 20分钟、1小时30分（纯数字按分钟，至少 1 分钟）",
+                    g_surfaceEverySec > 0 ? g_surfaceEverySec : 2700, v)) {
+                g_surfaceEverySec = (int)(std::min)((std::max)(v, 60LL), 30LL * 86400);
+                g_lastGlance = NowEpoch();
+                confWrite();
+            }
         }
         if (LOWORD(wParam) == ID_MODE_TOPMOST) {
             g_displayMode = 1;          // 始终置顶
@@ -5855,8 +6036,10 @@ void confCreate() {
         ofs << "CountdownRepeat: " << (g_countdownRepeatEnabled ? 1 : 0) << std::endl;
         ofs << "HoverHide: " << (g_hoverHideEnabled ? 1 : 0) << std::endl;
         ofs << "HoverHideDelay: " << g_hoverHideDelayMs << std::endl;
-        ofs << "SurfaceLead: " << g_surfaceLeadMin << std::endl;
-        ofs << "SurfaceEvery: " << g_surfaceEveryMin << std::endl;
+        ofs << "SurfaceLead: " << (g_surfaceLeadSec + 59) / 60 << std::endl;     // 旧版本读的分钟值
+        ofs << "SurfaceEvery: " << (g_surfaceEverySec + 59) / 60 << std::endl;
+        ofs << "SurfaceLeadSec: " << g_surfaceLeadSec << std::endl;
+        ofs << "SurfaceEverySec: " << g_surfaceEverySec << std::endl;
     ofs << "ShowHidden: " << (g_showHidden ? 1 : 0) << std::endl;
     ofs << "SinkCompleted: " << (g_sinkCompleted ? 1 : 0) << std::endl;
     ofs << "DueInputMode: " << g_dueInputMode << std::endl;
@@ -5878,6 +6061,7 @@ void readFromFile(int& x, int& y) {
     int bgc = GetGValue(g_bgColor);
     int bb = GetBValue(g_bgColor);
 
+    bool leadSecSeen = false, everySecSeen = false;
     while (std::getline(ifs, line)) {
         if (line.find("Window_X:") == 0) {
             x = std::stoi(line.substr(line.find(":") + 2));
@@ -5925,11 +6109,17 @@ void readFromFile(int& x, int& y) {
         else if (line.find("CountdownRepeat:") == 0) {
             g_countdownRepeatEnabled = (std::stoi(line.substr(line.find(":") + 2)) != 0);
         }
-        else if (line.find("SurfaceLead:") == 0) {
-            try { g_surfaceLeadMin = (std::max)(1, std::stoi(line.substr(line.find(":") + 1))); } catch (...) {}
+        else if (line.find("SurfaceLead:") == 0) {      // 旧键（分钟）；有 SurfaceLeadSec 时以它为准
+            try { if (!leadSecSeen) g_surfaceLeadSec = (std::max)(1, std::stoi(line.substr(line.find(":") + 1))) * 60; } catch (...) {}
         }
         else if (line.find("SurfaceEvery:") == 0) {
-            try { g_surfaceEveryMin = (std::max)(0, std::stoi(line.substr(line.find(":") + 1))); } catch (...) {}
+            try { if (!everySecSeen) g_surfaceEverySec = (std::max)(0, std::stoi(line.substr(line.find(":") + 1))) * 60; } catch (...) {}
+        }
+        else if (line.find("SurfaceLeadSec:") == 0) {
+            try { g_surfaceLeadSec = (std::max)(0, std::stoi(line.substr(line.find(":") + 1))); leadSecSeen = true; } catch (...) {}
+        }
+        else if (line.find("SurfaceEverySec:") == 0) {
+            try { g_surfaceEverySec = (std::max)(0, std::stoi(line.substr(line.find(":") + 1))); everySecSeen = true; } catch (...) {}
         }
         else if (line.find("CompleteAction:") == 0) {
             int v = std::atoi(line.substr(line.find(":") + 1).c_str());

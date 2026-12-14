@@ -27,8 +27,8 @@ struct Config {
     var bgAlpha = 128
     var fontFamily = "PingFang SC"
     var displayMode = 2          // 0 = 附着桌面, 1 = 始终置顶, 2 = 智能浮现（新安装默认）
-    var surfaceLead = 10         // 智能浮现：截止前多少分钟浮现
-    var surfaceEvery = 45        // 智能浮现：每隔多少分钟轻浮现一次（0 = 关闭）
+    var surfaceLead = 600        // 智能浮现：截止前多少秒浮现（0 = 关闭；配置键 SurfaceLeadSec，旧键 SurfaceLead 为分钟）
+    var surfaceEvery = 2700      // 智能浮现：每隔多少秒轻浮现一次（0 = 关闭；配置键 SurfaceEverySec，旧键 SurfaceEvery 为分钟）
     var countdownRepeat = false  // 新建独立倒计时时「重复」的默认值
     var hoverHide = true         // 始终置顶时鼠标悬停隐藏（按住 ⌘ 可操作）
     var hoverHideDelay = 1000    // 悬停多久后才隐藏（毫秒）；隐藏后鼠标离开卡片即恢复
@@ -58,6 +58,7 @@ struct Config {
         var c = Config()
         c.todoPath = supportDir.appendingPathComponent("TODO.txt").path
         guard let s = try? String(contentsOf: configURL, encoding: .utf8) else { return c }
+        var leadSecSeen = false, everySecSeen = false
         for line in s.split(whereSeparator: \.isNewline) {
             guard let i = line.firstIndex(of: ":") else { continue }
             let key = line[..<i].trimmingCharacters(in: .whitespaces)
@@ -78,8 +79,10 @@ struct Config {
             case "BgColor_B": c.bg.b = n
             case "FontFamily": if !val.isEmpty, val != "Microsoft YaHei UI" { c.fontFamily = val }
             case "DisplayMode": c.displayMode = n
-            case "SurfaceLead": c.surfaceLead = max(1, n)
-            case "SurfaceEvery": c.surfaceEvery = max(0, n)
+            case "SurfaceLead": if !leadSecSeen { c.surfaceLead = max(1, n) * 60 }
+            case "SurfaceEvery": if !everySecSeen { c.surfaceEvery = max(0, n) * 60 }
+            case "SurfaceLeadSec": c.surfaceLead = max(0, n); leadSecSeen = true
+            case "SurfaceEverySec": c.surfaceEvery = max(0, n); everySecSeen = true
             case "CountdownRepeat": c.countdownRepeat = n != 0
             case "HoverHide": c.hoverHide = n != 0
             case "HoverHideDelay": c.hoverHideDelay = max(0, min(60000, n))
@@ -117,7 +120,9 @@ struct Config {
         out += "FontFamily: \(fontFamily)\nDisplayMode: \(displayMode)\nCountdownRepeat: \(countdownRepeat ? 1 : 0)\n"
         out += "HoverHide: \(hoverHide ? 1 : 0)\nShowHidden: \(showHidden ? 1 : 0)\nSinkCompleted: \(sinkCompleted ? 1 : 0)\nOtherFolded: \(otherFolded ? 1 : 0)\nTimerFolded: \(timerFolded ? 1 : 0)\n"
         out += "DueInputMode: \(dueInputMode)\n"
-        out += "SurfaceLead: \(surfaceLead)\nSurfaceEvery: \(surfaceEvery)\nHoverHideDelay: \(hoverHideDelay)\n"
+        // SurfaceLead / SurfaceEvery 是旧版本读的分钟值；新版本以 …Sec 为准
+        out += "SurfaceLead: \((surfaceLead + 59) / 60)\nSurfaceEvery: \((surfaceEvery + 59) / 60)\n"
+        out += "SurfaceLeadSec: \(surfaceLead)\nSurfaceEverySec: \(surfaceEvery)\nHoverHideDelay: \(hoverHideDelay)\n"
         out += "CompleteAction: \(completeAction)\n"
         out += "SyncApple: \(syncApple ? 1 : 0)\nSyncGoogle: \(syncGoogle ? 1 : 0)\nSyncList: \(syncList)\n"
         out += "SyncEvery: \(syncEvery)\nGoogleClientId: \(googleClientId)\nGoogleClientSecret: \(googleClientSecret)\n"
@@ -709,6 +714,44 @@ func formatSpanHuman(_ v: Int) -> String {
     return out
 }
 
+/// 菜单里「自定义时长…」的输入：30s / 2m / 1h30m / 1d，或中文单位 45秒、2分钟、1小时30分、1天；纯数字按分钟
+func parseDurationInput(_ raw: String) -> Int? {
+    var t = String(raw.filter { !$0.isWhitespace }.map { c -> Character in
+        if let v = c.unicodeScalars.first?.value, (0xFF10...0xFF19).contains(v), let u = Unicode.Scalar(v - 0xFF10 + 0x30) { return Character(u) }
+        return c
+    }).lowercased()
+    for (a, b) in [("小时", "h"), ("钟头", "h"), ("分钟", "m"), ("秒钟", "s"), ("min", "m"), ("sec", "s"),
+                   ("天", "d"), ("时", "h"), ("分", "m"), ("秒", "s")] {
+        t = t.replacingOccurrences(of: a, with: b)
+    }
+    guard !t.isEmpty else { return nil }
+    if t.allSatisfy({ $0.isASCII && $0.isNumber }) { t += "m" }
+    return parseSpanText(t)
+}
+
+/// 弹出一个输入时长的小对话框；取消返回 nil
+func promptSpanInput(title: String, hint: String, initial: Int) -> Int? {
+    var text = formatSpanHuman(initial)
+    while true {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = hint
+        a.addButton(withTitle: "确定"); a.addButton(withTitle: "取消")
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        f.stringValue = text
+        a.accessoryView = f
+        a.window.initialFirstResponder = f
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        text = f.stringValue
+        if let v = parseDurationInput(text) { return v }
+        let e = NSAlert()
+        e.messageText = "没看懂这个时长"
+        e.informativeText = "可以写 45秒、2分钟、1小时30分，或 90s、1h30m。"
+        e.runModal()
+    }
+}
+
 let everyPresets = [15 * 60, 30 * 60, 3600, 2 * 3600, 4 * 3600, 86400]   // 周期提醒间隔（_EVERY=）
 
 /// 能否暂停：独立倒计时，或按剩余时长设定（_CD）的任务；固定截止日期的任务不能暂停
@@ -1165,7 +1208,7 @@ final class CardView: NSView {
                 rs[i].pillExpired = rem <= 0
                 rs[i].pillFrac = rem <= 0 ? 1 : (total > 0 ? clamp01(Double(rem) / Double(total)) : 1)
                 rs[i].pillTone = rem <= 0 ? 2 : ((rem <= 60 || (total > 0 && rem * 5 <= total)
-                    || (cfg.displayMode == 2 && rem <= cfg.surfaceLead * 60)) ? 1 : 0)
+                    || (cfg.displayMode == 2 && rem <= cfg.surfaceLead)) ? 1 : 0)
                 rs[i].pillLabel = dueLabel(rs[i].due, showDate: rs[i].showDate)
                 hasDuePill = true
             } else if rs[i].paused && !rs[i].done {   // 暂停中的倒计时：剩余时长 + 暂停符号，进度环停在暂停处
@@ -2130,10 +2173,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let now = nowEpoch()
         if lastGlance == 0 { lastGlance = now }   // 启动后先等一个完整间隔
         let busy = userIsBusy
-        let upcoming = nextOpenDue > 0 && nextOpenDue - now <= cfg.surfaceLead * 60
+        let upcoming = cfg.surfaceLead > 0 && nextOpenDue > 0 && nextOpenDue - now <= cfg.surfaceLead
         var glance = false
         if peekActive && peekGlance && now < peekUntil { glance = true }
-        else if !peekActive && cfg.surfaceEvery > 0 && hasOpenItems && now - lastGlance >= cfg.surfaceEvery * 60 {
+        else if !peekActive && cfg.surfaceEvery > 0 && hasOpenItems && now - lastGlance >= cfg.surfaceEvery {
             lastGlance = now
             if !busy { glance = true; peekUntil = now + peekGlanceSec }
         }
@@ -2309,14 +2352,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         // ── 设置：显示方式 / 任务列表 / 外观 / 同步 / TODO 文件
         m.addItem(.separator())
         let mode = NSMenu()
-        add(mode, "智能浮现（推荐）", #selector(setMode(_:)), 2, checked: cfg.displayMode == 2)
+        add(mode, "智能浮现", #selector(setMode(_:)), 2, checked: cfg.displayMode == 2)
         add(mode, "附着桌面", #selector(setMode(_:)), 0, checked: cfg.displayMode == 0)
         add(mode, "始终置顶", #selector(setMode(_:)), 1, checked: cfg.displayMode == 1)
         mode.addItem(.separator())
+        // 预设 → 自定义时长… → 分隔 → 关闭；当前值不是预设时勾在「自定义（…）」上
         let lead = NSMenu()
-        for v in [5, 10, 15, 30] { add(lead, "提前 \(v) 分钟", #selector(setSurfaceLead(_:)), v, checked: cfg.surfaceLead == v) }
+        let leadPresets = [30, 60, 300, 600]
+        for v in leadPresets { add(lead, "提前 " + formatSpanHuman(v), #selector(setSurfaceLead(_:)), v, checked: cfg.surfaceLead == v) }
+        let leadCustom = cfg.surfaceLead > 0 && !leadPresets.contains(cfg.surfaceLead)
+        add(lead, leadCustom ? "自定义（提前 \(formatSpanHuman(cfg.surfaceLead))）…" : "自定义时长…", #selector(customSurfaceLead), checked: leadCustom)
+        lead.addItem(.separator())
+        add(lead, "关闭", #selector(setSurfaceLead(_:)), 0, checked: cfg.surfaceLead == 0)
         let every = NSMenu()
-        for v in [30, 45, 60, 0] { add(every, v > 0 ? "每 \(v) 分钟" : "关闭", #selector(setSurfaceEvery(_:)), v, checked: cfg.surfaceEvery == v) }
+        let glancePresets = [1800, 2700, 3600]
+        for v in glancePresets { add(every, "每 " + formatSpanHuman(v), #selector(setSurfaceEvery(_:)), v, checked: cfg.surfaceEvery == v) }
+        let everyCustom = cfg.surfaceEvery > 0 && !glancePresets.contains(cfg.surfaceEvery)
+        add(every, everyCustom ? "自定义（每 \(formatSpanHuman(cfg.surfaceEvery))）…" : "自定义时长…", #selector(customSurfaceEvery), checked: everyCustom)
+        every.addItem(.separator())
+        add(every, "关闭", #selector(setSurfaceEvery(_:)), 0, checked: cfg.surfaceEvery == 0)
         if cfg.displayMode == 2 {
             submenu(mode, "临近截止时浮现", lead)
             submenu(mode, "定时轻浮现", every)
@@ -2442,6 +2496,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc func setSurfaceLead(_ s: NSMenuItem) { cfg.surfaceLead = s.tag; saveConfig(); updatePeek(); refresh(force: true) }
     @objc func setCompleteAction(_ s: NSMenuItem) { cfg.completeAction = s.tag; saveConfig(); refresh(force: true) }
     @objc func setSurfaceEvery(_ s: NSMenuItem) { cfg.surfaceEvery = s.tag; lastGlance = nowEpoch(); saveConfig() }
+    @objc func customSurfaceLead() {
+        guard let v = promptSpanInput(title: "临近截止时浮现", hint: "截止前多久浮现？例如 45秒、2分钟、1小时（纯数字按分钟）",
+                                      initial: cfg.surfaceLead > 0 ? cfg.surfaceLead : 600) else { return }
+        cfg.surfaceLead = min(v, 30 * 86400); saveConfig(); updatePeek(); refresh(force: true)
+    }
+    @objc func customSurfaceEvery() {
+        guard let v = promptSpanInput(title: "定时轻浮现", hint: "每隔多久轻浮现一次？例如 20分钟、1小时30分（纯数字按分钟，至少 1 分钟）",
+                                      initial: cfg.surfaceEvery > 0 ? cfg.surfaceEvery : 2700) else { return }
+        cfg.surfaceEvery = min(max(v, 60), 30 * 86400); lastGlance = nowEpoch(); saveConfig()
+    }
     @objc func toggleHoverHide() { cfg.hoverHide.toggle(); updateHoverHide(); saveConfig() }
     @objc func setHoverDelay(_ s: NSMenuItem) { cfg.hoverHideDelay = s.tag; hoverStart = nil; saveConfig() }
     @objc func toggleShowHidden() { animateLayout { cfg.showHidden.toggle() }; saveConfig() }
