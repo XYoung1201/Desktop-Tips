@@ -841,6 +841,8 @@ final class UIState {
     var offer = AlertOffer.none  // 横幅上限时 20 秒的选项
     var restartSpan = 0          // 再计一轮 / 推迟的时长（秒）
     var restartDue = 0           // 到点的那个截止时间（推迟时以它为起点）
+    var pingKey = ""             // 刚发出周期提醒、等用户点「继续提醒」的条目；20 秒无响应就给它加上 _PAUSE
+    var pingAt = Date()
     var lastPing: [String: Int] = [:]   // 各条目最近一次周期提醒的时刻
     var alertStart = Date()
     var shaking = false
@@ -859,7 +861,7 @@ let ui = UIState()
 
 enum BannerAction { case done, snooze, dismiss, restart, editDue, stopEvery }
 /// 倒计时「再计一轮」/ 截止日期「推迟」/ 周期提醒「继续提醒」
-enum AlertOffer { case none, restart, postpone, cycle }   // cycle：周期提醒（完成 / 暂停提醒 / 知道了）
+enum AlertOffer { case none, restart, postpone, cycle }   // cycle：周期提醒（完成 / 继续提醒 · 20s / 知道了）
 
 /// 周期提醒的时刻改过（开始时间 / 间隔 / 继续）：当前已到的那个周期点不当作新的提醒
 func markEveryChanged(_ key: String) {
@@ -2659,6 +2661,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         for i in dueMeta.indices { dueMeta[i].seen = false }
         var metaChanged = false, fileChanged = false
         var fires: [(key: String, title: String, detail: String, offer: AlertOffer, span: Int, due: Int)] = []
+        // 周期提醒发出后 20 秒内没点「继续提醒」：给该条目加上 _PAUSE（只暂停周期提醒，开始时间与周期都保留）
+        if !ui.pingKey.isEmpty && Date().timeIntervalSince(ui.pingAt) >= alertRestartSec {
+            if let idx = findItemLine(lines, -1, ui.pingKey) {
+                var P = parseLine(lines[idx])
+                if P.repeatSec > 0 && !P.paused && !P.ok { P.paused = true; lines[idx] = formatLine(P); fileChanged = true }
+            }
+            ui.pingKey = ""
+        }
         func meta(_ key: String, _ due: Int) -> Int {
             if let i = dueMetaIndex(key, due) { dueMeta[i].seen = true; return i }
             dueMeta.append(DueMeta(due: due, setAt: now, fired: false, key: key, seen: true))
@@ -2730,6 +2740,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if metaChanged { saveDueMeta() }
         nextOpenDue = nextDue; hasOpenItems = openItems
         for f in fires {
+            if f.offer == .cycle { ui.pingKey = f.key; ui.pingAt = Date() }
             startAlert(f.title, f.detail, key: f.key, offer: f.offer, span: f.span, due: f.due)
         }
         updatePeek()
@@ -2741,20 +2752,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if task { v.append((.done, "完成")) }
         let left = alertRestartLeft()
         if left > 0 {
-            let label = (ui.offer == .postpone ? "推迟 " : "再计 ") + formatSpanHuman(ui.restartSpan)
+            let label = ui.offer == .cycle ? "继续提醒" : (ui.offer == .postpone ? "推迟 " : "再计 ") + formatSpanHuman(ui.restartSpan)
             v.append((.restart, label + String(format: " · %02ds", left)))
         }
         if task && ui.offer == .postpone { v.append((.editDue, "改截止日期…")) }
-        else if ui.offer == .cycle { v.append((.stopEvery, "暂停提醒")) }
-        else { v.append((.snooze, "+5 分钟")) }
+        else if ui.offer != .cycle { v.append((.snooze, "+5 分钟")) }
         v.append((.dismiss, "知道了"))
         return v
     }
 
     /// 「再计一轮 / 顺延」按钮还剩几秒（0 = 已过期或不提供）
     func alertRestartLeft() -> Int {
-        guard ui.alertActive, ui.offer != .none, ui.offer != .cycle, !ui.alertTaskKey.isEmpty else { return 0 }
-        return max(0, Int(ceil(alertRestartSec - Date().timeIntervalSince(ui.alertStart))))
+        guard ui.alertActive, ui.offer != .none, !ui.alertTaskKey.isEmpty else { return 0 }
+        if ui.offer == .cycle && ui.pingKey != ui.alertTaskKey { return 0 }
+        return max(0, Int(ceil(alertRestartSec - Date().timeIntervalSince(ui.offer == .cycle ? ui.pingAt : ui.alertStart))))
     }
 
     /// 「知道了」：不重复的独立倒计时到点后从文件里移除；任务保留截止时间（显示为已超时）
@@ -2776,7 +2787,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             return
         case .restart where !key.isEmpty && alertRestartLeft() > 0:
             let now = nowEpoch(), span = ui.restartSpan
-            if ui.offer == .postpone {  // 固定截止日期：按同样的时长把截止日期推迟到将来
+            if ui.offer == .cycle {            // 周期提醒：继续，下一次照常提醒
+                ui.pingKey = ""
+            } else if ui.offer == .postpone {  // 固定截止日期：按同样的时长把截止日期推迟到将来
                 var nd = ui.restartDue > 0 ? ui.restartDue : now
                 while nd <= now { nd += span }
                 setItemDue(-1, key, nd)

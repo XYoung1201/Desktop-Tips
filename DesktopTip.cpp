@@ -201,8 +201,10 @@ static steady_clock::time_point g_alertStarted;
 static std::wstring g_alertTitle;
 static std::wstring g_alertDetail;
 static std::wstring g_alertTaskKey;          // 触发提醒的条目键（任务或独立倒计时）
-// 提醒横幅上限时 20 秒的选项：倒计时「再计一轮」/ 截止日期「推迟」；OFFER_CYCLE：周期提醒（完成 / 暂停提醒 / 知道了）
+// 提醒横幅上限时 20 秒的选项：倒计时「再计一轮」/ 截止日期「推迟」/ 周期提醒「继续提醒」（OFFER_CYCLE）
 enum { OFFER_NONE = 0, OFFER_RESTART = 1, OFFER_POSTPONE = 2, OFFER_CYCLE = 4 };
+static std::wstring g_pingKey;               // 刚发出周期提醒、等用户点「继续提醒」的条目；20 秒无响应就给它加上 _PAUSE
+static steady_clock::time_point g_pingAt;
 static int g_alertOffer = OFFER_NONE;
 static long long g_alertRestartSpan = 0;     // 再计一轮 / 推迟的时长（秒）
 static long long g_alertRestartDue = 0;      // 到点的那个截止时间（推迟时以它为起点）
@@ -1870,6 +1872,15 @@ static void CheckDeadlines(HWND hwnd)
     bool metaChanged = false, fileChanged = false;
     struct Fire { std::wstring key, title, detail; int offer = OFFER_NONE; long long span = 0; long long due = 0; };
 
+    // 周期提醒发出后 20 秒内没点「继续提醒」：给该条目加上 _PAUSE（只暂停周期提醒，开始时间与周期都保留）
+    if (!g_pingKey.empty() && duration<double>(steady_clock::now() - g_pingAt).count() >= ALERT_RESTART_SEC) {
+        int idx = FindItemLine(lines, -1, g_pingKey);
+        if (idx >= 0) {
+            LineInfo P = ParseLine(lines[(size_t)idx]);
+            if (P.repeat > 0 && !P.paused && !P.ok) { P.paused = true; lines[(size_t)idx] = FormatLine(P); fileChanged = true; }
+        }
+        g_pingKey.clear();
+    }
     std::vector<Fire> fires;
 
     auto meta = [&](const std::wstring& key, long long due) -> size_t {
@@ -1973,16 +1984,18 @@ static void CheckDeadlines(HWND hwnd)
     g_nextOpenDue = nextDue;
     g_hasOpenItems = openItems;
     for (const auto& f : fires) {
+        if (f.offer == OFFER_CYCLE) { g_pingKey = f.key; g_pingAt = steady_clock::now(); }
         StartCardAlert(hwnd, f.title, f.detail, f.key, f.offer, f.span, f.due);
     }
     UpdatePeek(hwnd);
 }
 
-// 「再计一轮 / 推迟」按钮还剩几秒（0 = 已过期或不提供）
+// 「再计一轮 / 推迟 / 继续提醒」按钮还剩几秒（0 = 已过期或不提供）
 static int AlertRestartLeft()
 {
-    if (!g_alertActive || g_alertOffer == OFFER_NONE || g_alertOffer == OFFER_CYCLE || g_alertTaskKey.empty()) return 0;
-    double el = duration<double>(steady_clock::now() - g_alertStarted).count();
+    if (!g_alertActive || g_alertOffer == OFFER_NONE || g_alertTaskKey.empty()) return 0;
+    if (g_alertOffer == OFFER_CYCLE && g_pingKey != g_alertTaskKey) return 0;
+    double el = duration<double>(steady_clock::now() - (g_alertOffer == OFFER_CYCLE ? g_pingAt : g_alertStarted)).count();
     int left = (int)std::ceil((double)ALERT_RESTART_SEC - el);
     return left > 0 ? left : 0;
 }
@@ -1995,12 +2008,12 @@ static std::vector<std::pair<int, std::wstring>> BannerButtonSpec()
     if (int left = AlertRestartLeft()) {
         wchar_t sec[16];
         swprintf(sec, 16, L" · %02ds", left);
-        std::wstring label = (g_alertOffer == OFFER_POSTPONE ? L"推迟 " : L"再计 ") + FormatSpanHuman(g_alertRestartSpan);
+        std::wstring label = g_alertOffer == OFFER_CYCLE ? L"继续提醒"
+            : (g_alertOffer == OFFER_POSTPONE ? L"推迟 " : L"再计 ") + FormatSpanHuman(g_alertRestartSpan);
         v.push_back({ BANNER_RESTART, label + sec });
     }
     if (task && g_alertOffer == OFFER_POSTPONE) v.push_back({ BANNER_EDIT_DUE, L"改截止日期…" });
-    else if (g_alertOffer == OFFER_CYCLE) v.push_back({ BANNER_STOP_EVERY, L"暂停提醒" });
-    else v.push_back({ BANNER_SNOOZE, L"+5 分钟" });
+    else if (g_alertOffer != OFFER_CYCLE) v.push_back({ BANNER_SNOOZE, L"+5 分钟" });
     v.push_back({ BANNER_DISMISS, L"知道了" });
     return v;
 }
@@ -2040,7 +2053,9 @@ static void HandleBannerAction(HWND hwnd, int action)
     }
     if (action == BANNER_RESTART && !key.empty() && AlertRestartLeft() > 0) {
         long long now = NowEpoch(), span = g_alertRestartSpan;
-        if (g_alertOffer == OFFER_POSTPONE) {   // 固定截止日期：按同样的时长把截止日期推迟到将来
+        if (g_alertOffer == OFFER_CYCLE) {         // 周期提醒：继续，下一次照常提醒
+            g_pingKey.clear();
+        } else if (g_alertOffer == OFFER_POSTPONE) {   // 固定截止日期：按同样的时长把截止日期推迟到将来
             long long nd = g_alertRestartDue > 0 ? g_alertRestartDue : now;
             while (nd <= now) nd += span;
             SetItemDue(-1, key, nd, -1);
