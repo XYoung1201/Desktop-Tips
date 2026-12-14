@@ -477,10 +477,10 @@ function fmtDays(s) { const d = s / DAY; return d < 1 ? (s / 3600).toFixed(s < 3
    TODO 行模型（移植自 DesktopTip.cpp 的 ParseLine / FormatLine）
    ===================================================================== */
 const DUE_RE = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T\t]+(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?)?$/;
-function parseDue(t) {
+function parseDue(t, dayStart) {   // 只写日期：截止取 23:59:59，开始（dayStart）取 00:00:00
   const m = DUE_RE.exec(t.trim()); if (!m) return null;
   const y = +m[1], mo = +m[2], d = +m[3];
-  let h = 23, mi = 59, s = 59;
+  let h = 23, mi = 59, s = 59; if (dayStart) h = mi = s = 0;
   if (m[4] !== undefined) { h = +m[4]; mi = +m[5]; s = m[6] ? +m[6] : 0; }
   if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return null;
   return cnEpoch(y, mo, d, h, mi, s);
@@ -502,7 +502,7 @@ function parseRepeat(tok) {
 function spanText(s) { s = Math.max(1, s); const d = Math.floor(s / DAY), h = Math.floor(s % DAY / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (d ? d + "d" : "") + (h ? h + "h" : "") + (m ? m + "m" : "") + (x ? x + "s" : ""); }
 function repText(r) { return r % DAY === 0 ? r / DAY + "d" : r % 3600 === 0 ? r / 3600 + "h" : r % 60 === 0 ? r / 60 + "m" : r + "s"; }
 function repSpan(r) { return r % DAY === 0 ? `${r / DAY} 天` : r % 3600 === 0 ? `${r / 3600} 小时` : r % 60 === 0 ? `${r / 60} 分钟` : `${r} 秒`; }
-function repLabel(r, L) { return L && (L.cd || L.kind === "countdown") ? `周期 ${repSpan(r)}` : `每 ${repSpan(r)} 提醒`; }
+function repLabel(r, L) { return `每 ${repSpan(r)} 提醒` + (L && L.paused ? "（已暂停）" : ""); }
 
 function stripTok(s, tok) { s = s.replace(/\s+$/, ""); return s.endsWith(tok) ? [s.slice(0, -tok.length).replace(/\s+$/, ""), true] : [s, false]; }
 function lastTok(s) { s = s.replace(/\s+$/, ""); const i = Math.max(s.lastIndexOf(" "), s.lastIndexOf("\t")); return i >= 0 ? [s.slice(i + 1), s.slice(0, i).replace(/\s+$/, "")] : [s, ""]; }
@@ -510,6 +510,22 @@ function stripDue(s) {
   s = s.replace(/\s+$/, ""); const at = s.lastIndexOf("@");
   if (at < 0 || (at > 0 && !/[ \t]/.test(s[at - 1]))) return [s, null];
   const d = parseDue(s.slice(at + 1)); return d === null ? [s, null] : [s.slice(0, at).replace(/\s+$/, ""), d];
+}
+function stripStart(s) {
+  s = s.replace(/\s+$/, ""); const at = s.lastIndexOf("^");
+  if (at < 0 || (at > 0 && !/[ \t]/.test(s[at - 1]))) return [s, null];
+  const d = parseDue(s.slice(at + 1), true); return d === null ? [s, null] : [s.slice(0, at).replace(/\s+$/, ""), d];
+}
+/* 周期提醒的下一次时刻（开始 + k × 间隔，> t） */
+function everyNext(L, t) { if (!L.repeat || L.start == null) return null; return t < L.start ? L.start : L.start + (Math.floor((t - L.start) / L.repeat) + 1) * L.repeat; }
+/* 旧写法换算（与 DesktopTip.cpp 的 NormalizeLegacy 一致）：_PAUSE=剩余 → 截止 = 现在 + 剩余；没有开始时间的 _EVERY → 补开始时间 */
+function normalizeLegacy(L) {
+  const T = now();
+  if (L.pauseLeft > 0) { if (L.due == null) { L.due = T + L.pauseLeft; L.cd = true; } L.pauseLeft = 0; L.paused = L.repeat > 0; }
+  if (L.repeat > 0 && L.start == null) {
+    if (L.due != null && L.due > T) L.start = L.due - Math.ceil((L.due - T) / L.repeat) * L.repeat;
+    else L.start = L.due != null ? L.due : T;
+  }
 }
 function stripFlags(body, L, allowOk, allowDue, allowFold) {
   let ch = true, hit;
@@ -521,25 +537,28 @@ function stripFlags(body, L, allowOk, allowDue, allowFold) {
     if (allowFold) { [body, hit] = stripTok(body, "_FOLD"); if (hit) { L.fold = ch = true; continue; } }
     if (allowDue) { [body, hit] = stripTok(body, "_CD"); if (hit) { L.cd = ch = true; continue; } }
     if (allowDue) { [body, hit] = stripTok(body, "_DATE"); if (hit) { L.showDate = ch = true; continue; } }
-    if (allowDue && !L.repeat && L.due == null) {
+    if (!allowDue) continue;
+    [body, hit] = stripTok(body, "_PAUSE"); if (hit) { L.paused = ch = true; continue; }
+    if (!L.repeat) {
       const [tok, rest] = lastTok(body);
       if (tok.startsWith("_EVERY=")) { const v = parseSpan(tok.slice(7)); if (v) { L.repeat = v; body = rest; ch = true; continue; } }
     }
-    if (allowDue && !L.paused && L.due == null) {
+    if (!L.paused) {
       const [tok, rest] = lastTok(body);
-      if (tok.startsWith("_PAUSE=")) { const v = parseSpan(tok.slice(7)); if (v) { L.paused = L.cd = true; L.pauseLeft = v; body = rest; ch = true; continue; } }
+      if (tok.startsWith("_PAUSE=")) { const v = parseSpan(tok.slice(7)); if (v) { L.paused = true; L.pauseLeft = v; body = rest; ch = true; continue; } }
     }
-    if (allowDue && L.paused && !L.repeat) { const [tok, rest] = lastTok(body); const r = parseRepeat(tok); if (r) { L.repeat = r; body = rest; ch = true; continue; } }
-    if (allowDue && L.due == null && !L.paused) {
+    if (L.start == null) { let st; [body, st] = stripStart(body); if (st !== null) { L.start = st; ch = true; continue; } }
+    if (L.paused && !L.repeat) { const [tok, rest] = lastTok(body); const r = parseRepeat(tok); if (r) { L.repeat = r; body = rest; ch = true; continue; } }
+    if (L.due == null) {
       let tmp = body; const [tok, rest] = lastTok(tmp); const rep = parseRepeat(tok); if (rep) tmp = rest;
       let due; [tmp, due] = stripDue(tmp);
-      if (due !== null) { L.due = due; if (rep) L.repeat = rep; body = tmp; ch = true; continue; }
+      if (due !== null) { L.due = due; if (rep && !L.repeat) L.repeat = rep; body = tmp; ch = true; continue; }
     }
   }
   return body;
 }
 function parseLine(raw) {
-  const L = { kind: "blank", lead: "", text: "", ok: false, hide: false, fold: false, show: false, level: 0, due: null, repeat: 0, cd: false, paused: false, pauseLeft: 0, showDate: false };
+  const L = { kind: "blank", lead: "", text: "", ok: false, hide: false, fold: false, show: false, level: 0, due: null, start: null, repeat: 0, cd: false, paused: false, pauseLeft: 0, showDate: false };
   const s = raw.replace(/\s+$/, ""); const b = s.length - s.replace(/^[ \t]+/, "").length;
   const indent = s.slice(0, b), t = s.slice(b);
   if (!t) return L;
@@ -554,14 +573,14 @@ function parseLine(raw) {
     L.lead = indent + t.slice(0, n); L.text = stripFlags(t.slice(n), L, false, false, false); return L;
   }
   if (t[0] === "!") {
-    const C = { ...L }; const body = stripFlags(t.slice(1).trim(), C, true, true, false);
-    if (C.due != null || C.paused) { C.kind = "countdown"; C.lead = indent + "! "; C.text = body.trim(); return C; }
+    const C = { ...L }; const body = stripFlags(t.slice(1).trim(), C, true, true, false); normalizeLegacy(C);
+    if (C.due != null) { C.kind = "countdown"; C.lead = indent + "! "; C.text = body.trim(); return C; }
   }
   L.kind = "todo";
   let body;
   if ((t[0] === "-" || t[0] === "*") && t.length > 1 && t[1] === " ") { L.lead = indent + t.slice(0, 2); body = t.slice(2); }
   else { L.lead = indent; body = t; }
-  L.text = stripFlags(body, L, true, true, false).trim();
+  L.text = stripFlags(body, L, true, true, false).trim(); normalizeLegacy(L);
   return L;
 }
 function formatLine(L) {
@@ -571,15 +590,14 @@ function formatLine(L) {
   if (L.kind === "heading" || L.kind === "meta") return s + (L.hide ? " _HIDE" : "");
   if (L.kind === "group") return s + (L.hide ? " _HIDE" : "") + (L.fold ? " _FOLD" : "");
   let marker = false;
-  // 与 DesktopTip.cpp 的 FormatLine 完全一致：@截止 _EVERY= _CD _DATE _HIDE _SHOW _OK
-  if (L.paused) { if (L.repeat > 0) s += " _EVERY=" + repText(L.repeat); s += " _PAUSE=" + spanText(L.pauseLeft); marker = true; }
-  else {
-    if (L.due != null) { s += " @" + fmtDue(L.due); marker = true; }
-    // 有截止时间：截止前的周期提醒 / 倒计时的一轮时长；没有截止时间的待办：长期周期提醒
-    if (L.repeat > 0 && (L.due != null || L.kind === "todo")) { s += " _EVERY=" + repText(L.repeat); marker = true; }
-    if (L.due != null && L.cd && L.kind === "todo") s += " _CD";
-  }
-  if (L.showDate && (L.due != null || L.paused)) { s += " _DATE"; marker = true; }
+  // 与 DesktopTip.cpp 的 FormatLine 完全一致：^开始 @截止 _EVERY= _CD _PAUSE _DATE _HIDE _SHOW _OK
+  const every = L.repeat > 0 && L.start != null;   // 周期提醒必须有开始时间
+  if (L.start != null) { s += " ^" + fmtDue(L.start); marker = true; }
+  if (L.due != null) { s += " @" + fmtDue(L.due); marker = true; }
+  if (every) s += " _EVERY=" + repText(L.repeat);
+  if (L.due != null && L.cd && L.kind === "todo") s += " _CD";
+  if (every && L.paused) s += " _PAUSE";
+  if (L.showDate && (L.due != null || every)) { s += " _DATE"; marker = true; }
   if (L.hide) { s += " _HIDE"; marker = true; }
   if (L.show) { s += " _SHOW"; marker = true; }
   if (L.ok) s += marker ? " _OK" : "_OK";
@@ -835,7 +853,7 @@ function renderKPIs() {
   const delta = week - prevWeek;
   const k = (label, val, sub, extra = "", cls = "") => `<div class="kpi ${cls}"><div class="k">${label}</div><div class="v num">${val}</div><div class="d">${sub}</div>${extra}</div>`;
   $("#kpis").innerHTML =
-    k("进行中", open.length, `${S.doc.groups.length} 个分组 · ${items.filter(L => L.paused).length} 个暂停`) +
+    k("进行中", open.length, `${S.doc.groups.length} 个分组 · ${items.filter(L => L.paused && L.repeat).length} 个暂停提醒`) +
     k("今日完成", today, A.completes.length ? `累计记录 ${A.completes.length} 次完成` : "勾选后在这里累计") +
     k("近 7 天完成", week, A.completes.length ? (delta >= 0 ? `<span class="tag good">↑ ${delta}</span> 比上周` : `<span class="tag crit">↓ ${-delta}</span> 比上周`) : "—", spark(wk, 64, 24, "var(--s3)")) +
     k("已逾期", overdue.length, overdue.length ? esc(overdue.sort((a, b) => a.due - b.due)[0].text).slice(0, 18) : "没有逾期", "", overdue.length ? "alert" : "") +
@@ -845,8 +863,12 @@ function renderKPIs() {
 
 /* 清单 */
 function dueSnap(L, T) {
-  if (L.paused) return { cls: "paused", text: "已暂停 · 剩 " + fmtSpan(L.pauseLeft, true), frac: null };
-  if (L.due == null) return null;
+  if (L.due == null) {   // 没有截止时间的周期提醒：距下一次提醒还有多久（暂停时照样推算）
+    const nx = everyNext(L, T); if (nx == null) return null;
+    const left = nx - T, rel = left < DAY ? fmtSpan(left) : fmtSpan(left, true), abs = "下次 " + fmtWhen(nx, T);
+    const [text, other] = L.showDate ? [abs, rel] : [rel, abs];
+    return { cls: L.paused ? "paused" : "", text, abs: other, frac: L.paused ? null : T < L.start ? 1 : Math.max(0, Math.min(1, left / L.repeat)) };
+  }
   const left = L.due - T;
   const setAt = dueMetaFor(L);
   let frac = null;
@@ -862,14 +884,14 @@ function pillHTML(L, T) {
   const col = d.cls === "over" ? "var(--crit)" : d.cls === "soon" ? "var(--warn)" : d.cls === "paused" ? "var(--ink-4)" : "var(--accent)";
   const r = d.frac == null ? `<svg viewBox="0 0 18 18">${d.cls === "paused" ? `<g transform="translate(3 3) scale(.5)" style="stroke:${col};fill:none;stroke-width:2.6"><path d="M9 6v12M15 6v12"/></g>` : ring(9, 9, 6.5, 2.4, 1, col)}</svg>`
     : `<svg viewBox="0 0 18 18">${ring(9, 9, 6.5, 2.4, d.frac, col)}</svg>`;
-  return `<span class="pill ${d.cls}" data-due="${L.line}" title="截止 ${L.due != null ? esc(fmtDue(L.due)) : ""}">${r}<span class="num">${esc(d.text)}</span>${d.abs && !L.ok ? `<span class="lab" style="color:var(--ink-3)">· ${esc(d.abs)}</span>` : ""}</span>`;
+  return `<span class="pill ${d.cls}" data-due="${L.line}" title="${L.due != null ? "截止 " + esc(fmtDue(L.due)) : "周期提醒" + (L.paused ? "（已暂停）" : "")}">${r}<span class="num">${esc(d.text)}</span>${d.abs && !L.ok ? `<span class="lab" style="color:var(--ink-3)">· ${esc(d.abs)}</span>` : ""}</span>`;
 }
 function itemVisible(L) {
   if (!S.showHidden && (L.hide || L.groupHidden) && !L.show) return false;
   if (S.q && !L.text.toLowerCase().includes(S.q)) return false;
   if (S.tab === "open") return !L.ok;
   if (S.tab === "done") return L.ok;
-  if (S.tab === "due") return !L.ok && (L.due != null || L.paused);
+  if (S.tab === "due") return !L.ok && (L.due != null || L.repeat > 0);
   return true;
 }
 function itemHTML(L, T) {
@@ -892,9 +914,9 @@ function renderList() {
   const cds = doc.countdowns.filter(itemVisible);
   $("#cds").innerHTML = cds.length ? `<div class="cdrow">${cds.map(L => {
     const d = dueSnap(L, T) || {}; const col = d.cls === "over" ? "var(--crit)" : d.cls === "soon" ? "var(--warn)" : d.cls === "paused" ? "var(--ink-4)" : "var(--accent)";
-    return `<div class="cdcard" data-line="${L.line}"><svg width="40" height="40" viewBox="0 0 40 40">${ring(20, 20, 16, 4, L.paused ? (L.repeat ? Math.min(1, L.pauseLeft / L.repeat) : 1) : d.frac == null ? 1 : d.frac, col)}</svg>
-      <div style="min-width:0;flex:1"><div class="nm">${esc(L.text)}</div><div class="tm num" data-cd="${L.line}">${L.paused ? fmtSpan(L.pauseLeft) : esc(d.text || "")}</div>
-      <div class="sm">${L.paused ? "已暂停" : esc(d.abs || "")}${L.repeat ? " · " + repLabel(L.repeat, L) : ""}</div></div>
+    return `<div class="cdcard" data-line="${L.line}"><svg width="40" height="40" viewBox="0 0 40 40">${ring(20, 20, 16, 4, d.frac == null ? 1 : d.frac, col)}</svg>
+      <div style="min-width:0;flex:1"><div class="nm">${esc(L.text)}</div><div class="tm num" data-cd="${L.line}">${esc(d.text || "")}</div>
+      <div class="sm">${esc(d.abs || "")}${L.repeat ? " · " + repLabel(L.repeat, L) : ""}</div></div>
       ${S.editable ? `<button class="more" style="opacity:1" data-act="menu" aria-label="更多">${icon("dots")}</button>` : ""}</div>`;
   }).join("")}</div>` : "";
 
@@ -1051,7 +1073,7 @@ function barPath(x, y, w, h, r) { if (h <= 0) return ""; r = Math.min(r, w / 2, 
 const EV = {
   complete: ["check", "完成"], add: ["plus", "新增"], delete: ["trash", "删除"], rename: ["edit", "改名"],
   due_set: ["clock", "设定截止"], due_change: ["clock", "调整截止"], due_clear: ["x", "取消截止"], cycle: ["cycle", "按周期顺延"],
-  pause: ["pause", "暂停倒计时"], resume: ["play", "继续倒计时"], hide: ["eyeoff", "在桌面隐藏"], unhide: ["eye", "取消隐藏"],
+  pause: ["pause", "暂停周期提醒"], resume: ["play", "继续周期提醒"], hide: ["eyeoff", "在桌面隐藏"], unhide: ["eye", "取消隐藏"],
   move: ["move", "移动"], every_set: ["cycle", "设定周期"], every_clear: ["x", "停止周期提醒"], reopen: ["undo", "重新打开"], group_add: ["folder", "新建分组"], group_del: ["folder", "删除分组"], import: ["flag", "开始记录"],
 };
 const KEY_TYPES = new Set(["complete", "add", "delete", "rename", "due_set", "due_change", "due_clear", "reopen", "group_add", "group_del", "move", "import"]);
@@ -1077,7 +1099,7 @@ function renderFeed() {
     else if (e.type === "move") a = `${lab}「${esc(e.text)}」到 ${esc(e.group || "未分组")}`;
     else if (e.type === "due_set" || e.type === "due_change" || e.type === "cycle") a = `${lab}「${esc(e.text)}」→ ${fmtWhen(e.due, T)}`;
     else if (e.type === "every_set" || e.type === "every_clear") a = `${lab}「${esc(e.text)}」· ${repSpan(e.repeat || 0)}`;
-    else if (e.type === "pause") a = `${lab}「${esc(e.text)}」· 剩余 ${fmtSpan(e.left || 0, true)}`;
+    else if (e.type === "pause") a = e.left ? `${lab}「${esc(e.text)}」· 剩余 ${fmtSpan(e.left, true)}` : `${lab}「${esc(e.text)}」${e.repeat ? "· 每 " + repSpan(e.repeat) : ""}`;
     else a = `${lab}「${esc(e.text)}」`;
     const b = [];
     if (e.type !== "import" && e.group) b.push(`<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:7px;height:7px;border-radius:2px;background:${groupColor(e.group)}"></i>${esc(e.group)}</span>`);
@@ -1208,15 +1230,14 @@ function openMenu(anchor, line) {
   const L = parseLine(S.text.split("\n")[line]);
   const items = [
     ["edit", "改名…", () => promptText("修改任务", L.text, v => editLine(line, x => { x.text = v; }, "已改名"))],
-    ["clock", L.due != null || L.paused ? "修改截止时间…" : "设置截止时间…", () => promptDue(line, L)],
+    ["clock", L.due != null ? "修改截止时间…" : "设置截止时间…", () => promptDue(line, L)],
   ];
-  if (L.due != null || L.paused) items.push([L.showDate ? "clock" : "flag", L.showDate ? "改为显示剩余时间" : "改为显示截止日期", () => editLine(line, x => { x.showDate = !x.showDate; }, "显示方式已切换")]);
-  if (L.due != null && (L.cd || L.kind === "countdown")) items.push(["pause", "暂停倒计时", () => editLine(line, x => { x.pauseLeft = Math.max(1, x.due - now()); x.paused = true; x.due = null; }, "已暂停")]);
-  if (L.paused) items.push(["play", "继续倒计时", () => editLine(line, x => { x.due = now() + x.pauseLeft; x.paused = false; x.pauseLeft = 0; }, "已继续")]);
-  if (L.due != null || L.paused) items.push(["x", "取消截止时间", () => editLine(line, x => { x.due = null; x.paused = false; x.cd = false; x.repeat = 0; }, "已取消截止时间")]);
-  if (L.kind === "todo" && L.due == null && !L.paused) {   // 没有截止时间：长期周期提醒（DesktopTip 每隔该间隔提醒一次）
-    items.push(["cycle", L.repeat ? `周期提醒（每 ${repSpan(L.repeat)}）…` : "周期提醒…", () => promptEvery(line, L)]);
-    if (L.repeat) items.push(["x", "关闭周期提醒", () => editLine(line, x => { x.repeat = 0; }, "已关闭周期提醒")]);
+  if (L.due != null || L.repeat) items.push([L.showDate ? "clock" : "flag", L.showDate ? "改为显示剩余时间" : "改为显示日期", () => editLine(line, x => { x.showDate = !x.showDate; }, "显示方式已切换")]);
+  if (L.due != null) items.push(["x", "取消截止时间", () => editLine(line, x => { x.due = null; x.cd = false; if (!x.repeat) x.showDate = false; }, "已取消截止时间")]);
+  if (L.kind === "todo") {   // 开始时间 + 周期提醒：从开始时间起每隔该间隔提醒一次，有截止时间的到截止为止
+    items.push(["cycle", L.repeat ? `周期提醒（每 ${repSpan(L.repeat)}）…` : "开始时间与周期提醒…", () => promptEvery(line, L)]);
+    if (L.repeat) items.push([L.paused ? "play" : "pause", L.paused ? "继续周期提醒" : "暂停周期提醒", () => editLine(line, x => { x.paused = !x.paused; }, L.paused ? "已继续周期提醒" : "已暂停周期提醒（截止时间照常）")]);
+    if (L.repeat) items.push(["x", "关闭周期提醒", () => editLine(line, x => { x.repeat = 0; x.paused = false; }, "已关闭周期提醒")]);
   }
   items.push(null, [L.hide ? "eye" : "eyeoff", L.hide ? "在桌面显示" : "在桌面隐藏", () => editLine(line, x => { x.hide = !x.hide; }, L.hide ? "已取消隐藏" : "已在桌面隐藏")]);
   items.push(null, ["trash", "删除", () => { if (confirmDel(L.text)) deleteLine(line, "已删除"); }, "danger"]);
@@ -1248,31 +1269,36 @@ function promptText(title, val, done) {
   });
 }
 function promptDue(line, L) {
-  const T = now(); const cur = L.due ?? (L.paused ? T + L.pauseLeft : T + DAY);
+  const T = now(); const cur = L.due ?? T + DAY;
   const p = tparts(cur);
   modal(`<h4>截止时间</h4><p>「${esc(L.text)}」· 按东八区时间</p>
     <div class="quick">${[["1 小时后", T + 3600], ["今晚 22:00", (() => { const q = tparts(T); return cnEpoch(q.y, q.mo, q.d, 22); })()], ["明天 18:00", (() => { const q = tparts(T + DAY); return cnEpoch(q.y, q.mo, q.d, 18); })()], ["一周后", T + 7 * DAY]].map(([l, v]) => `<button class="btn" data-q="${v}">${l}</button>`).join("")}</div>
     <div class="f"><label>日期与时间</label><input class="inp" type="datetime-local" step="60" id="md" value="${p.y}-${pad(p.mo)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}"></div>
-    <div class="f"><label>周期（_EVERY）：固定日期为截止前每隔多久提醒，倒计时为到点后再计一轮的时长（不设截止时间的待办可在菜单「周期提醒」里设为长期周期提醒）</label><select class="inp" id="mr"><option value="0">无</option>${[[1800, "30 分钟"], [3600, "1 小时"], [DAY, "1 天"], [7 * DAY, "1 周"], ...(L.repeat && ![1800, 3600, DAY, 7 * DAY].includes(L.repeat) ? [[L.repeat, repSpan(L.repeat)]] : [])].map(([v, l]) => `<option value="${v}" ${L.repeat === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
     <div class="act"><button class="btn" data-x>取消</button><button class="btn pri" data-ok>保存</button></div>`, m => {
     $$("[data-q]", m).forEach(b => b.onclick = () => { const q = tparts(+b.dataset.q); $("#md", m).value = `${q.y}-${pad(q.mo)}-${pad(q.d)}T${pad(q.h)}:${pad(q.mi)}`; });
     $("[data-x]", m).onclick = closeModal;
     $("[data-ok]", m).onclick = () => {
       const v = $("#md", m).value; const mm = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(v); if (!mm) return;
-      const due = cnEpoch(+mm[1], +mm[2], +mm[3], +mm[4], +mm[5]); const rep = +$("#mr", m).value;
-      closeModal(); editLine(line, x => { x.due = due; x.paused = false; x.pauseLeft = 0; x.repeat = rep; x.cd = false; }, "截止时间已更新");
+      const due = cnEpoch(+mm[1], +mm[2], +mm[3], +mm[4], +mm[5]);
+      closeModal(); editLine(line, x => { x.due = due; x.cd = false; }, "截止时间已更新");   // 开始时间与周期提醒保留
     };
   });
 }
 
 function promptEvery(line, L) {
-  const opts = [[900, "15 分钟"], [1800, "30 分钟"], [3600, "1 小时"], [7200, "2 小时"], [14400, "4 小时"], [DAY, "1 天"], [7 * DAY, "1 周"]];
+  const opts = [[0, "无"], [900, "15 分钟"], [1800, "30 分钟"], [3600, "1 小时"], [7200, "2 小时"], [14400, "4 小时"], [DAY, "1 天"], [7 * DAY, "1 周"]];
   if (L.repeat && !opts.some(o => o[0] === L.repeat)) opts.push([L.repeat, repSpan(L.repeat)]);
-  modal(`<h4>周期提醒</h4><p>「${esc(L.text)}」没有截止时间：DesktopTip 会从现在起每隔这段时间提醒一次，直到完成或关闭。</p>
+  const T = now(); const p = tparts(L.start ?? Math.floor(T / 60) * 60);
+  modal(`<h4>开始时间与周期提醒</h4><p>「${esc(L.text)}」：DesktopTip 从开始时间起每隔这段时间提醒一次；有截止时间的提醒到截止为止，没有的一直提醒，直到完成或关闭。</p>
+    <div class="f"><label>开始时间（^，可以是过去的时刻）</label><input class="inp" type="datetime-local" step="60" id="ms" value="${p.y}-${pad(p.mo)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}"></div>
     <div class="f"><label>间隔（_EVERY）</label><select class="inp" id="mr">${opts.map(([v, l]) => `<option value="${v}" ${(L.repeat || 3600) === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
     <div class="act"><button class="btn" data-x>取消</button><button class="btn pri" data-ok>保存</button></div>`, m => {
     $("[data-x]", m).onclick = closeModal;
-    $("[data-ok]", m).onclick = () => { const rep = +$("#mr", m).value; closeModal(); editLine(line, x => { x.repeat = rep; }, "周期提醒已设定"); };
+    $("[data-ok]", m).onclick = () => {
+      const mm = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec($("#ms", m).value); if (!mm) return;
+      const st = cnEpoch(+mm[1], +mm[2], +mm[3], +mm[4], +mm[5]); const rep = +$("#mr", m).value;
+      closeModal(); editLine(line, x => { x.start = st; x.repeat = rep; if (!rep) x.paused = false; }, rep ? "周期提醒已设定" : "开始时间已设定");
+    };
   });
 }
 
@@ -1318,7 +1344,7 @@ setInterval(() => {
     const L = parseLine(S.text.split("\n")[+el.dataset.due] || ""); L.line = +el.dataset.due; const d = dueSnap(L, T); if (!d) return;
     const n = el.querySelector(".num"); if (n && n.textContent !== d.text) n.textContent = d.text;
   });
-  $$("[data-cd]").forEach(el => { const L = parseLine(S.text.split("\n")[+el.dataset.cd] || ""); if (L.paused) return; const d = dueSnap(L, T); if (d) el.textContent = d.text; });
+  $$("[data-cd]").forEach(el => { const L = parseLine(S.text.split("\n")[+el.dataset.cd] || ""); const d = dueSnap(L, T); if (d) el.textContent = d.text; });
 }, 1000);
 setInterval(poll, 15000);
 setInterval(() => { if (S.doc) { renderLive(); renderHero(); renderUpcoming(); } }, 60000);

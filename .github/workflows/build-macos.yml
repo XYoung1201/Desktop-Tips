@@ -13,6 +13,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Test sync expansion (Mirror.swift)
+        run: swiftc macOS/Mirror.swift macOS/tests/mirror_test.swift -o /tmp/mirror_test && /tmp/mirror_test
       - name: Build DesktopTip.app
         run: bash macOS/build.sh
       - name: Package

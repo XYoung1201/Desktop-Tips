@@ -4,10 +4,12 @@
 // TODO.txt 行首：# 大标题 / > 次要说明 / ## 分组（### 子分组 …）/ ! 独立倒计时 / - 或 * 或直接文字 = 待办；
 //   单独一行 ## 结束所有分组，单独一行 ### 结束二级及更深的分组。
 // 行尾标记（顺序任意）：_OK 已完成、_HIDE 隐藏、_FOLD 折叠分组、_SHOW 分组折叠/隐藏时仍显示、
-//   @YYYY-MM-DD HH:MM:SS 截止时间、_EVERY=30m 周期提醒：到点后按间隔重复（s/m/h/d；旧写法 /30m 仍可读）；
-//   没有截止时间的待办写 _EVERY=… 表示长期周期提醒：从设定时刻起每隔该间隔提醒一次，直到完成或关闭、
-//   _CD 按剩余时长设定的倒计时（可暂停）、_PAUSE=25m30s 倒计时已暂停及剩余时长、
-//   _DATE 计时胶囊显示截止日期（默认显示剩余时间）。
+//   @YYYY-MM-DD HH:MM:SS 截止时间、^YYYY-MM-DD HH:MM:SS 开始时间、
+//   _EVERY=30m 周期提醒（s/m/h/d；旧写法 /30m 仍可读）：必须有开始时间，从开始时间起每隔该间隔提醒一次，
+//     有截止时间的提醒到截止为止，没有截止时间的一直提醒，直到完成或关闭、
+//   _CD 按剩余时长设定的倒计时、_PAUSE 暂停周期提醒（不影响截止时间）、_DATE 计时胶囊显示日期（默认显示剩余时间）。
+// 旧文件：没有开始时间的 _EVERY 读入时补上开始时间（有截止时间的按「截止 − k × 间隔」对齐，原来的提醒时刻不变）；
+//   `_PAUSE=25m30s` 读入时换算成「现在 + 剩余时长」的截止时间。
 import Cocoa
 
 // MARK: - Paths & config
@@ -130,9 +132,8 @@ struct Config {
 
 var cfg = Config.load()
 
-// 暂停按条目进行：倒计时（独立倒计时 `!`、带 _CD 或重复间隔的任务）可暂停，暂停时把剩余时长写成
-// 行尾的 `_PAUSE=25m30s`（去掉 @截止时间），继续时按剩余时长重新算截止时间；固定截止日期的任务只能清除截止时间。
-// 旧版的全局「暂停提醒」（配置键 PauseUntil）已移除。
+// 暂停按条目进行，只暂停周期提醒（_EVERY）：行尾写一个不带时长的 `_PAUSE`，截止时间照常走、照常提醒；
+// 下一次周期提醒的时刻仍按开始时间推算。旧版的全局「暂停提醒」（配置键 PauseUntil）已移除。
 let completeActionLabels = ["保留在列表中（划掉）", "显示完成特效后隐藏（_HIDE）", "显示完成特效后删除"]
 
 // MARK: - TODO file
@@ -184,10 +185,13 @@ struct LineInfo {
     var level = 0          // 分组层级：## = 1，### = 2 …
     var hasDue = false
     var due = 0            // 截止时间（Unix 秒）
-    var repeatSec = 0      // 重复间隔（秒）
-    var cd = false         // _CD：按「剩余时长」设定的倒计时（可暂停）；没有它的任务截止时间视为固定日期
-    var paused = false     // _PAUSE=…：倒计时已暂停（此时没有 @截止时间）
-    var pauseLeft = 0      // 暂停时的剩余秒数
+    var hasStart = false
+    var start = 0          // ^开始时间（Unix 秒）：周期提醒从这里起算
+    var repeatSec = 0      // _EVERY 周期提醒的间隔（秒）；0 = 没有
+    var cd = false         // _CD：按「剩余时长」设定的倒计时；没有它的任务截止时间视为固定日期
+    var paused = false     // _PAUSE：周期提醒已暂停（截止时间不受影响）
+    var pauseLeft = 0      // 旧写法 _PAUSE=25m30s 的剩余时长，只在读入时用来换算
+    var legacy = false     // 读入了旧写法，需要写回成新写法
     var showDate = false   // _DATE：胶囊显示截止日期而不是剩余时间
 }
 
@@ -202,7 +206,8 @@ func keyDisplayName(_ k: String) -> String { (isCountdownKey(k) || isGroupKey(k)
 let dueRegex = try! NSRegularExpression(pattern: "^(\\d{4})[-/.](\\d{1,2})[-/.](\\d{1,2})(?:[ T\\t]+(\\d{1,2})[:：](\\d{2})(?:[:：](\\d{2}))?)?$")
 
 /// 「YYYY-MM-DD」「YYYY-MM-DD HH:MM」「YYYY-MM-DD HH:MM:SS」；只写日期视为当天 23:59:59
-func parseDueText(_ s: String) -> Int? {
+/// dayStart：只写日期时取当天 00:00:00（开始时间），否则取 23:59:59（截止时间）
+func parseDueText(_ s: String, dayStart: Bool = false) -> Int? {
     let s = trimmed(s)
     guard let m = dueRegex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) else { return nil }
     func g(_ i: Int) -> Int? {
@@ -212,6 +217,7 @@ func parseDueText(_ s: String) -> Int? {
     }
     guard let y = g(1), let mo = g(2), let d = g(3) else { return nil }
     var h = 23, mi = 59, sec = 59
+    if dayStart { h = 0; mi = 0; sec = 0 }
     if let hh = g(4), let mm = g(5) { h = hh; mi = mm; sec = g(6) ?? 0 }
     guard (1971...2999).contains(y), (1...12).contains(mo), (1...31).contains(d), h < 24, mi < 60, sec < 60 else { return nil }
     let comps = DateComponents(year: y, month: mo, day: d, hour: h, minute: mi, second: sec)
@@ -251,6 +257,19 @@ func stripDue(_ s: inout String) -> Int? {
     guard let due = parseDueText(String(s[s.index(after: at)...])) else { return nil }
     s = trimRight(String(s[..<at]))
     return due
+}
+
+/// 行尾「^日期 [时间]」：开始时间（规则同截止时间）
+func stripStart(_ s: inout String) -> Int? {
+    s = trimRight(s)
+    guard let at = s.lastIndex(of: "^") else { return nil }
+    if at > s.startIndex {
+        let prev = s[s.index(before: at)]
+        if prev != " " && prev != "\t" { return nil }
+    }
+    guard let v = parseDueText(String(s[s.index(after: at)...]), dayStart: true) else { return nil }
+    s = trimRight(String(s[..<at]))
+    return v
 }
 
 /// 行尾「/30m」之类的重复间隔
@@ -318,23 +337,58 @@ func stripFlags(_ body: inout String, _ L: inout LineInfo, ok allowOk: Bool, due
         if stripSuffix(&body, "_HIDE") { L.hide = true; changed = true; continue }
         if allowOk, stripSuffix(&body, "_SHOW") { L.show = true; changed = true; continue }
         if allowFold, stripSuffix(&body, "_FOLD") { L.fold = true; changed = true; continue }
-        if allowDue, stripSuffix(&body, "_CD") { L.cd = true; changed = true; continue }
-        if allowDue, stripSuffix(&body, "_DATE") { L.showDate = true; changed = true; continue }
-        if allowDue, L.repeatSec == 0, !L.hasDue, let rep = stripEvery(&body) { L.repeatSec = rep; changed = true; continue }
-        if allowDue, !L.paused, !L.hasDue, let left = stripPause(&body) {
-            L.paused = true; L.cd = true; L.pauseLeft = left; changed = true; continue
-        }
-        if allowDue, L.paused, L.repeatSec == 0, let rep = stripRepeat(&body) {   // 暂停中的重复间隔：「/30m _PAUSE=…」
+        guard allowDue else { continue }
+        if stripSuffix(&body, "_CD") { L.cd = true; changed = true; continue }
+        if stripSuffix(&body, "_DATE") { L.showDate = true; changed = true; continue }
+        if !L.paused, stripSuffix(&body, "_PAUSE") { L.paused = true; changed = true; continue }
+        if L.repeatSec == 0, let rep = stripEvery(&body) { L.repeatSec = rep; changed = true; continue }
+        if !L.paused, let left = stripPause(&body) { L.paused = true; L.pauseLeft = left; changed = true; continue }   // 旧写法
+        if !L.hasStart, let st = stripStart(&body) { L.hasStart = true; L.start = st; changed = true; continue }
+        if L.paused, L.repeatSec == 0, let rep = stripRepeat(&body) {   // 旧写法：暂停中的重复间隔「/30m _PAUSE=…」
             L.repeatSec = rep; changed = true; continue
         }
-        if allowDue, !L.hasDue, !L.paused {
+        if !L.hasDue {
             var tmp = body
             let rep = stripRepeat(&tmp)
             if let d = stripDue(&tmp) {
-                L.hasDue = true; L.due = d; if let rep = rep { L.repeatSec = rep }
+                L.hasDue = true; L.due = d; if let rep = rep, L.repeatSec == 0 { L.repeatSec = rep }
                 body = tmp; changed = true; continue
             }
         }
+    }
+}
+
+/// 周期提醒最近一个已到的提醒时刻（≤ now；还没到开始时间返回 0）
+func everyLastPoint(_ L: LineInfo, _ now: Int) -> Int {
+    guard L.repeatSec > 0, L.hasStart, now >= L.start else { return 0 }
+    return L.start + (now - L.start) / L.repeatSec * L.repeatSec
+}
+
+/// 周期提醒下一次的提醒时刻（> now；没有周期提醒返回 0）
+func everyNextPoint(_ L: LineInfo, _ now: Int) -> Int {
+    guard L.repeatSec > 0, L.hasStart else { return 0 }
+    if now < L.start { return L.start }
+    return L.start + ((now - L.start) / L.repeatSec + 1) * L.repeatSec
+}
+
+/// 旧写法换算成新写法（L.legacy = true 表示需要写回）：
+///   `_PAUSE=25m30s`（暂停中的倒计时）→ 截止时间 = 现在 + 剩余时长；有周期提醒的保留为 `_PAUSE`（只暂停周期提醒）；
+///   没有开始时间的 `_EVERY` → 补开始时间：有截止时间的取「截止 − k × 间隔」中不晚于现在的那个，原来的提醒节奏不变；
+///   没有截止时间的取现在（checkDeadlines 写回前会换成 deadlines 文件里记下的周期锚点）。
+func normalizeLegacy(_ L: inout LineInfo) {
+    let now = nowEpoch()
+    if L.pauseLeft > 0 {
+        if !L.hasDue { L.hasDue = true; L.due = now + L.pauseLeft; L.cd = true }
+        L.pauseLeft = 0
+        L.paused = L.repeatSec > 0
+        L.legacy = true
+    }
+    if L.repeatSec > 0 && !L.hasStart {
+        L.hasStart = true
+        if L.hasDue && L.due > now { L.start = L.due - (L.due - now + L.repeatSec - 1) / L.repeatSec * L.repeatSec }
+        else if L.hasDue { L.start = L.due }
+        else { L.start = now }
+        L.legacy = true
     }
 }
 
@@ -369,7 +423,8 @@ func parseLine(_ raw: String) -> LineInfo {
         var C = LineInfo()
         var body = trimmed(String(t.dropFirst()))
         stripFlags(&body, &C, ok: true, due: true, fold: false)
-        if C.hasDue || C.paused {
+        normalizeLegacy(&C)
+        if C.hasDue {
             C.kind = .countdown; C.lead = indent + "! "; C.text = trimmed(body)
             return C
         }
@@ -383,6 +438,7 @@ func parseLine(_ raw: String) -> LineInfo {
         L.lead = indent; body = t
     }
     stripFlags(&body, &L, ok: true, due: true, fold: false)
+    normalizeLegacy(&L)
     L.text = body
     return L
 }
@@ -402,17 +458,13 @@ func formatLine(_ L: LineInfo) -> String {
     default: break
     }
     var marker = false
-    if L.paused {
-        if L.repeatSec > 0 { s += " _EVERY=" + formatRepeatText(L.repeatSec) }
-        s += " _PAUSE=" + formatSpanText(L.pauseLeft)
-        marker = true
-    } else {
-        if L.hasDue { s += " @" + formatDueText(L.due); marker = true }
-        // 有截止时间：截止前的周期提醒 / 倒计时的一轮时长；没有截止时间的待办：长期周期提醒
-        if L.repeatSec > 0 && (L.hasDue || L.kind == .todo) { s += " _EVERY=" + formatRepeatText(L.repeatSec); marker = true }
-        if L.hasDue && L.cd && L.kind == .todo { s += " _CD" }
-    }
-    if L.showDate && (L.hasDue || L.paused) { s += " _DATE"; marker = true }
+    let every = L.repeatSec > 0 && L.hasStart   // 周期提醒必须有开始时间
+    if L.hasStart { s += " ^" + formatDueText(L.start); marker = true }
+    if L.hasDue { s += " @" + formatDueText(L.due); marker = true }
+    if every { s += " _EVERY=" + formatRepeatText(L.repeatSec) }
+    if L.hasDue && L.cd && L.kind == .todo { s += " _CD" }
+    if every && L.paused { s += " _PAUSE" }
+    if L.showDate && (L.hasDue || every) { s += " _DATE"; marker = true }
     if L.hide { s += " _HIDE"; marker = true }
     if L.show { s += " _SHOW"; marker = true }
     if L.ok { s += marker ? " _OK" : "_OK" }
@@ -483,6 +535,7 @@ func insertCountdownLine(_ name: String, _ due: Int, _ rep: Int) -> Bool {
     guard var lines = readTodoLines() else { return false }
     var C = LineInfo()
     C.kind = .countdown; C.lead = "! "; C.text = name; C.hasDue = true; C.due = due; C.repeatSec = rep
+    if rep > 0 { C.hasStart = true; C.start = nowEpoch() }
     var lastCd = -1, firstList = -1
     for (i, l) in lines.enumerated() {
         let L = parseLine(l)
@@ -611,7 +664,8 @@ func removeTaskTimer(_ key: String) {
 // MARK: - Deadline state（不写进 TODO 文件的部分）
 // ~/Library/Application Support/DesktopTip/deadlines，每行：due\tsetAt\tfired\t条目键（与 Windows 相同）
 
-// due = 0：暂停中的倒计时，setAt 存整段总长；due = -1（dueCycle）：无截止日期的长期周期提醒，setAt 存周期锚点
+// 旧版还有 due = 0（暂停中的倒计时）与 due = -1（dueCycle，无截止日期的周期锚点）的记录：
+// 现在周期提醒按 ^开始时间 推算，dueCycle 只在把旧写法换算成开始时间时读一次。
 struct DueMeta { var due: Int; var setAt: Int; var fired: Bool; var key: String; var seen = false }
 let dueCycle = -1
 
@@ -676,11 +730,14 @@ func migrateLegacyCountdowns() {
 }
 
 /// cd：nil = 保留原来的「倒计时 / 固定日期」属性
-func setItemDue(_ hint: Int, _ key: String, _ due: Int, keepRepeat: Bool = true, repeatSec: Int = 0, cd: Bool? = nil) {
+/// start：已有开始时间的条目把开始时间改成它（「再计一轮」从现在起算）
+func setItemDue(_ hint: Int, _ key: String, _ due: Int, keepRepeat: Bool = true, repeatSec: Int = 0, cd: Bool? = nil, start: Int? = nil) {
     let ok = editItemLine(hint, key) { L in
         guard L.kind == .todo || L.kind == .countdown else { return true }
-        L.hasDue = true; L.due = due; L.paused = false
+        L.hasDue = true; L.due = due
         if !keepRepeat { L.repeatSec = repeatSec }
+        if L.repeatSec > 0 && !L.hasStart { L.hasStart = true; L.start = nowEpoch() }
+        if let st = start, L.hasStart { L.start = st }
         if let cd = cd { L.cd = cd }
         return true
     }
@@ -711,50 +768,12 @@ func formatSpanHuman(_ v: Int) -> String {
 
 let everyPresets = [15 * 60, 30 * 60, 3600, 2 * 3600, 4 * 3600, 86400]   // 周期提醒间隔（_EVERY=）
 
-/// 能否暂停：独立倒计时，或按剩余时长设定（_CD）的任务；固定截止日期的任务不能暂停
-func isPausableCountdown(_ L: LineInfo) -> Bool {
-    guard !L.ok, L.hasDue, !L.paused else { return false }
-    let live = L.due > nowEpoch()
-    if L.kind == .countdown { return live }
-    return L.kind == .todo && L.cd && live
-}
-
-/// 暂停时记下整段倒计时的总长（deadlines 文件里 due = 0 的记录，setAt 存总长），继续后进度环接着走
-func pausedTotal(_ key: String) -> Int { dueMetaIndex(key, 0).map { dueMeta[$0].setAt } ?? 0 }
-
-func pauseItemCountdown(_ hint: Int, _ key: String) {
-    let now = nowEpoch()
-    var total = 0
-    let ok = editItemLine(hint, key) { L in
-        guard isPausableCountdown(L) else { return true }
-        var due = L.due
-        if due <= now && L.repeatSec > 0 { while due <= now { due += L.repeatSec } }
-        let setAt = dueSetAt(key, L.due)
-        total = (setAt > 0 && L.due > setAt) ? L.due - setAt : L.repeatSec
-        L.pauseLeft = max(1, due - now); L.paused = true; L.cd = true; L.hasDue = false
+/// 暂停 / 继续周期提醒（_PAUSE）：截止时间不受影响，下一次提醒时刻仍按开始时间推算
+func setItemEveryPaused(_ hint: Int, _ key: String, _ paused: Bool) {
+    editItemLine(hint, key) { L in
+        if L.repeatSec > 0 { L.paused = paused }
         return true
     }
-    if ok && total > 0 {
-        if let i = dueMetaIndex(key, 0) { dueMeta[i].setAt = total; dueMeta[i].fired = false }
-        else { dueMeta.append(DueMeta(due: 0, setAt: total, fired: false, key: key)) }
-        saveDueMeta()
-    }
-}
-
-/// 继续：按暂停时的剩余时长重新算截止时间
-func resumeItemCountdown(_ hint: Int, _ key: String) {
-    let now = nowEpoch()
-    var due = 0
-    let ok = editItemLine(hint, key) { L in
-        guard L.paused else { return true }
-        due = now + max(1, L.pauseLeft)
-        L.paused = false; L.hasDue = true; L.due = due; L.cd = true
-        return true
-    }
-    guard ok, due > 0 else { return }
-    let total = pausedTotal(key)
-    noteDueSet(key, due)
-    if total > due - now, let i = dueMetaIndex(key, due) { dueMeta[i].setAt = due - total; saveDueMeta() }
 }
 
 /// 勾选完成：按「勾选完成后」设置保留（划掉）、隐藏（_OK _HIDE）或删除该行
@@ -822,8 +841,6 @@ final class UIState {
     var offer = AlertOffer.none  // 横幅上限时 20 秒的选项
     var restartSpan = 0          // 再计一轮 / 推迟的时长（秒）
     var restartDue = 0           // 到点的那个截止时间（推迟时以它为起点）
-    var pingKey = ""             // 刚发出周期提醒、等用户点「继续提醒」的条目；20 秒无响应就去掉它的 _EVERY
-    var pingAt = Date()
     var lastPing: [String: Int] = [:]   // 各条目最近一次周期提醒的时刻
     var alertStart = Date()
     var shaking = false
@@ -842,7 +859,13 @@ let ui = UIState()
 
 enum BannerAction { case done, snooze, dismiss, restart, editDue, stopEvery }
 /// 倒计时「再计一轮」/ 截止日期「推迟」/ 周期提醒「继续提醒」
-enum AlertOffer { case none, restart, postpone, keep, cycle }   // cycle：无截止日期的长期周期提醒
+enum AlertOffer { case none, restart, postpone, cycle }   // cycle：周期提醒（完成 / 暂停提醒 / 知道了）
+
+/// 周期提醒的时刻改过（开始时间 / 间隔 / 继续）：当前已到的那个周期点不当作新的提醒
+func markEveryChanged(_ key: String) {
+    guard let lines = readTodoLines(), let idx = findItemLine(lines, -1, key) else { return }
+    ui.lastPing[key] = everyLastPoint(parseLine(lines[idx]), nowEpoch())
+}
 let alertRestartSec = 20.0      // 「再计一轮 / 顺延」按钮只保留 20 秒，无人响应就不开始下一轮
 
 func clamp01(_ v: Double) -> Double { min(1, max(0, v)) }
@@ -930,8 +953,10 @@ struct Row {
     var synthetic = false        // 程序生成的「计时」/「其他」标题（不对应文件中的行；折叠状态存配置）
     var hasDue = false
     var due = 0
-    var paused = false           // 倒计时已暂停（_PAUSE）
-    var pauseLeft = 0
+    var paused = false           // 周期提醒已暂停（_PAUSE）
+    var hasStart = false
+    var start = 0                // ^开始时间
+    var every = 0                // _EVERY 间隔
     var showDate = false         // _DATE：胶囊显示截止日期
     // 分组
     var folded = false
@@ -1074,12 +1099,12 @@ final class CardView: NSView {
                 r.type = .countdown
                 r.text = processPlaceholders(trimmed(L.text)); if r.text.isEmpty { r.text = "倒计时" }
                 r.key = itemKey(L); r.done = L.ok; r.hasDue = L.hasDue; r.due = L.due
-                r.paused = L.paused; r.pauseLeft = L.pauseLeft; r.showDate = L.showDate
+                r.paused = L.paused; r.hasStart = L.hasStart; r.start = L.start; r.every = L.repeatSec; r.showDate = L.showDate
             default:
                 r.type = .todo
                 r.text = processPlaceholders(L.text)
                 r.key = itemKey(L); r.done = L.ok; r.hasDue = L.hasDue; r.due = L.due
-                r.paused = L.paused; r.pauseLeft = L.pauseLeft; r.showDate = L.showDate
+                r.paused = L.paused; r.hasStart = L.hasStart; r.start = L.start; r.every = L.repeatSec; r.showDate = L.showDate
             }
             rs.append(r)
         }
@@ -1168,12 +1193,16 @@ final class CardView: NSView {
                     || (cfg.displayMode == 2 && rem <= cfg.surfaceLead * 60)) ? 1 : 0)
                 rs[i].pillLabel = dueLabel(rs[i].due, showDate: rs[i].showDate)
                 hasDuePill = true
-            } else if rs[i].paused && !rs[i].done {   // 暂停中的倒计时：剩余时长 + 暂停符号，进度环停在暂停处
-                let total = pausedTotal(rs[i].key)
-                rs[i].pill = true; rs[i].pillDue = true; rs[i].pillRunning = false; rs[i].pillPaused = true
-                rs[i].pillFrac = total > 0 ? clamp01(Double(rs[i].pauseLeft) / Double(total)) : 1
-                rs[i].pillTone = 0
-                rs[i].pillLabel = formatRemain(rs[i].pauseLeft)
+            } else if rs[i].every > 0 && rs[i].hasStart && !rs[i].done {
+                // 没有截止时间的周期提醒：显示距下一次提醒还有多久（暂停时照样推算，带暂停符号，点击继续）
+                var E = LineInfo(); E.hasStart = true; E.start = rs[i].start; E.repeatSec = rs[i].every
+                let nx = everyNextPoint(E, now), rem = nx - now
+                rs[i].pill = true; rs[i].pillDue = true; rs[i].pillRunning = !rs[i].paused; rs[i].pillPaused = rs[i].paused
+                rs[i].pillExpired = false
+                rs[i].pillFrac = now < rs[i].start ? 1 : clamp01(Double(rem) / Double(rs[i].every))
+                rs[i].pillTone = (!rs[i].paused && rem <= 60) ? 1 : 0
+                rs[i].pillLabel = dueLabel(nx, showDate: rs[i].showDate)
+                hasDuePill = true
             } else if rs[i].type == .todo, let t = timer(for: rs[i].key) {
                 rs[i].pill = true; rs[i].pillDue = false; rs[i].pillRunning = t.running
                 rs[i].pillFrac = Double(t.elapsed % 60) / 60
@@ -1548,7 +1577,7 @@ final class CardView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         if let b = bannerButtons.first(where: { $0.rect.contains(p) }) { controller?.bannerAction(b.action); return }
         if let h = pillRects.first(where: { $0.rect.contains(p) }) {
-            if h.kind == 2 { resumeItemCountdown(h.source, h.key) }                      // 暂停中的倒计时：继续
+            if h.kind == 2 { setItemEveryPaused(h.source, h.key, false); markEveryChanged(h.key) }   // 暂停中的周期提醒：继续
             else if h.kind == 1 { toggleItemDueDisplay(h.source, h.key) }                // 截止时间：该项切换「剩余时间 / 截止日期」
             else { toggleTaskTimerPause(h.key) }                                         // 正计时：暂停 / 继续
             controller?.refresh(force: true); return
@@ -1663,14 +1692,17 @@ final class DueDialog: NSObject, NSTextFieldDelegate {
     var fixedRepeat = 0
     var mode = 1
     var askName = false
+    var isStart = false   // 设定开始时间：可以是过去的时刻，「剩余时长」页改为「多久后开始」
     /// 到点后不再自动循环（倒计时会询问是否再计一轮），「重复」勾选框不再显示；
     /// 原有的 _EVERY 间隔（截止前的周期提醒）编辑时原样保留，改用右键 ▸ 截止时间 ▸ 周期提醒 设置
     var repeatAllowed: Bool { false }
 
-    init(heading: String, sub: String, askName: Bool, name: String, due: Int, repeatSec: Int, repeatChecked: Bool, mode: Int) {
+    init(heading: String, sub: String, askName: Bool, name: String, due: Int, repeatSec: Int, repeatChecked: Bool, mode: Int, isStart: Bool = false) {
         super.init()
         self.mode = mode
         self.askName = askName
+        self.isStart = isStart
+        if isStart { seg.setLabel("开始时间", forSegment: 0); seg.setLabel("多久后开始", forSegment: 1) }
         fixedRepeat = repeatSec
         alert.messageText = heading
         if !sub.isEmpty { alert.informativeText = sub }
@@ -1748,6 +1780,14 @@ final class DueDialog: NSObject, NSTextFieldDelegate {
     func updatePreview() {
         let now = nowEpoch(), due = current()
         var t: String
+        if isStart {
+            if mode == 1 && due <= now { t = "现在开始" }
+            else if due <= now { t = "已于 " + formatRemain(now - due) + " 前开始" }
+            else if mode == 0 { t = formatRemain(due - now) + " 后开始" }
+            else { t = "将于 " + formatDueText(due) + " 开始" }
+            preview.stringValue = t
+            return
+        }
         if due <= now { t = "这个时间已经过去了，请设一个将来的时刻" }
         else if mode == 0 { t = "还剩 " + formatRemain(due - now) }
         else { t = "将于 " + formatDueText(due) + " 到点" }
@@ -1761,7 +1801,7 @@ final class DueDialog: NSObject, NSTextFieldDelegate {
         let nm = seg.selectedSegment
         guard nm != mode else { return }
         var due = current()
-        if due <= nowEpoch() { due = nowEpoch() + 60 }
+        if due <= nowEpoch() && !isStart { due = nowEpoch() + 60 }
         mode = nm
         if nm == 0 { picker.dateValue = Date(timeIntervalSince1970: TimeInterval(due)) } else { setRel(due) }
         showMode(); updatePreview()
@@ -1776,8 +1816,10 @@ final class DueDialog: NSObject, NSTextFieldDelegate {
         defer { t.invalidate() }
         while true {
             guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-            let now = nowEpoch(), due = current()
-            if due <= now {
+            let now = nowEpoch()
+            var due = current()
+            if isStart && mode == 1 && due < now { due = now }
+            if due <= now && !isStart {
                 let a = NSAlert(); a.messageText = "请设一个将来的时刻。"; a.runModal()
                 continue
             }
@@ -2241,36 +2283,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 for mins in [5, 10, 15, 25, 30, 45, 60, 90] {
                     add(quick, mins % 60 == 0 ? "\(mins / 60) 小时后" : "\(mins) 分钟后", #selector(itemQuick(_:)), mins * 60)
                 }
-                // ① 时间 ▸：截止时间 / 倒计时的设置、快速设定、暂停、取消
-                let pauseTitle = L.paused ? "继续倒计时（剩 \(formatRemain(L.pauseLeft))）" : (isPausableCountdown(L) ? "暂停倒计时" : "")
+                // ① 时间 ▸：截止时间 / 倒计时的设置、快速设定、取消；开始时间与周期提醒（暂停只停周期提醒）
+                let pauseTitle = L.repeatSec > 0 ? (L.paused ? "继续周期提醒" : "暂停周期提醒") : ""
                 let time = NSMenu()
                 let timeTitle: String
                 if isCd {
-                    timeTitle = L.paused ? "倒计时（已暂停）" : "倒计时"
+                    timeTitle = "倒计时"
                     add(time, "修改倒计时…", #selector(itemSetDue))
                     submenu(time, "快速设定", quick)
-                    if !pauseTitle.isEmpty { time.addItem(.separator()); add(time, pauseTitle, #selector(itemPauseCountdown)) }
+                    if !pauseTitle.isEmpty { time.addItem(.separator()); add(time, pauseTitle, #selector(itemPauseEvery)) }
                     if L.hasDue { time.addItem(.separator()); add(time, L.showDate ? "显示为剩余时间" : "显示为截止日期", #selector(itemDueDisplay)) }
                 } else {
-                    let anyDue = L.hasDue || L.paused
-                    let isCountdown = anyDue && (L.cd || L.paused)
-                    timeTitle = isCountdown ? (L.paused ? "倒计时（已暂停）" : "倒计时") : "截止时间"
-                    add(time, !anyDue ? "设置截止时间…" : (isCountdown ? "修改倒计时…" : "修改截止时间…"), #selector(itemSetDue))
+                    let isCountdown = L.hasDue && L.cd
+                    timeTitle = isCountdown ? "倒计时" : (L.hasDue || !L.hasStart ? "截止时间" : "开始 / 周期提醒")
+                    add(time, !L.hasDue ? "设置截止时间…" : (isCountdown ? "修改倒计时…" : "修改截止时间…"), #selector(itemSetDue))
                     submenu(time, "快速倒计时", quick)
-                    if !pauseTitle.isEmpty || anyDue { time.addItem(.separator()) }
-                    if !pauseTitle.isEmpty { add(time, pauseTitle, #selector(itemPauseCountdown)) }
-                    if anyDue { add(time, isCountdown ? "取消倒计时" : "取消截止日期", #selector(itemClearDue)) }
-                    if (L.hasDue && !isCountdown) || !anyDue {   // 固定截止日期：截止前的周期提醒；无截止日期：长期周期提醒
-                        if !anyDue { time.addItem(.separator()) }
-                        let every = NSMenu()
-                        for sec in everyPresets {
-                            let it = add(every, "每 " + formatSpanHuman(sec), #selector(itemEvery(_:)), sec)
-                            it.state = L.repeatSec == sec ? .on : .off
-                        }
-                        if L.repeatSec > 0 { every.addItem(.separator()); add(every, "关闭周期提醒", #selector(itemEvery(_:)), 0) }
-                        submenu(time, L.repeatSec > 0 ? "周期提醒（每 \(formatSpanHuman(L.repeatSec))）" : "周期提醒", every)
+                    if L.hasDue { add(time, isCountdown ? "取消倒计时" : "取消截止日期", #selector(itemClearDue)) }
+                    time.addItem(.separator())
+                    add(time, L.hasStart ? "修改开始时间（\(formatDueShort(L.start))）…" : "设置开始时间…", #selector(itemSetStart))
+                    let every = NSMenu()   // 周期提醒：从开始时间起循环（没有开始时间的从现在开始）
+                    for sec in everyPresets {
+                        let it = add(every, "每 " + formatSpanHuman(sec), #selector(itemEvery(_:)), sec)
+                        it.state = L.repeatSec == sec ? .on : .off
                     }
-                    if L.hasDue { time.addItem(.separator()); add(time, L.showDate ? "显示为剩余时间" : "显示为截止日期", #selector(itemDueDisplay)) }
+                    if L.repeatSec > 0 { every.addItem(.separator()); add(every, "关闭周期提醒", #selector(itemEvery(_:)), 0) }
+                    submenu(time, L.repeatSec > 0 ? "周期提醒（每 \(formatSpanHuman(L.repeatSec))\(L.paused ? "，已暂停" : "")）" : "周期提醒", every)
+                    if !pauseTitle.isEmpty { add(time, pauseTitle, #selector(itemPauseEvery)) }
+                    if L.hasStart { add(time, L.repeatSec > 0 ? "清除开始时间（并关闭周期提醒）" : "清除开始时间", #selector(itemClearStart)) }
+                    if L.hasDue || L.repeatSec > 0 { time.addItem(.separator()); add(time, L.showDate ? "显示为剩余时间" : "显示为日期", #selector(itemDueDisplay)) }
                 }
                 submenu(m, timeTitle, time)
                 // ② 正计时 ▸
@@ -2493,16 +2533,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         stopAlertIfFor(menuTaskKey); refresh(force: true)
     }
     /// 暂停 / 继续该项的倒计时（_PAUSE=剩余时长）
-    @objc func itemPauseCountdown() {
+    /// 暂停 / 继续周期提醒（_PAUSE）
+    @objc func itemPauseEvery() {
         guard let lines = readTodoLines(), let idx = findItemLine(lines, menuHint, menuTaskKey) else { return }
-        if parseLine(lines[idx]).paused { resumeItemCountdown(idx, menuTaskKey) }
-        else { pauseItemCountdown(idx, menuTaskKey); stopAlertIfFor(menuTaskKey) }
+        let paused = parseLine(lines[idx]).paused
+        setItemEveryPaused(idx, menuTaskKey, !paused)
+        if paused { markEveryChanged(menuTaskKey) }
         refresh(force: true)
     }
     @objc func itemClearDue() {
         editItemLine(menuHint, menuTaskKey) { L in
             if L.kind == .countdown { return false }   // 独立倒计时没有截止时间就没有意义：直接删除
-            L.hasDue = false; L.repeatSec = 0; L.cd = false; L.paused = false; L.showDate = false; return true
+            L.hasDue = false; L.cd = false             // 开始时间与周期提醒保留
+            if L.repeatSec <= 0 { L.showDate = false }
+            return true
         }
         stopAlertIfFor(menuTaskKey); refresh(force: true)
     }
@@ -2510,15 +2554,41 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         setItemEvery(menuHint, menuTaskKey, s.tag)
         refresh(force: true)
     }
-    /// 设置 / 关闭周期提醒（_EVERY=）；没有截止日期的条目从现在起算第一个周期
+    /// 设置 / 关闭周期提醒（_EVERY=）。周期提醒必须有开始时间：还没有的，开始时间设为现在（取整到分钟）
     func setItemEvery(_ hint: Int, _ key: String, _ every: Int) {
-        if every <= 0 && ui.pingKey == key { ui.pingKey = "" }
-        var undated = false
         let ok = editItemLine(hint, key) { L in
-            if L.kind == .todo { L.repeatSec = max(0, every); undated = !L.hasDue && !L.paused }
+            guard L.kind == .todo else { return true }
+            L.repeatSec = max(0, every)
+            if every > 0 && !L.hasStart { L.hasStart = true; L.start = nowEpoch() / 60 * 60 }
+            if every <= 0 { L.paused = false }
             return true
         }
-        if ok && undated && every > 0 { noteDueSet(key, dueCycle) }
+        if ok { markEveryChanged(key) }
+    }
+    /// 设定 / 修改开始时间（对话框）；可以是过去的时刻
+    @objc func itemSetStart() {
+        let key = menuTaskKey
+        guard let lines = readTodoLines(), let idx = findItemLine(lines, menuHint, key) else { return }
+        let L = parseLine(lines[idx])
+        let dlg = DueDialog(heading: L.hasStart ? "修改开始时间" : "设置开始时间", sub: processPlaceholders(trimmed(L.text)),
+                            askName: false, name: L.text, due: L.hasStart ? L.start : nowEpoch() / 60 * 60,
+                            repeatSec: 0, repeatChecked: false, mode: 0, isStart: true)
+        guard let r = dlg.run() else { return }
+        if editItemLine(idx, key, { E in
+            if E.kind == .todo { E.hasStart = true; E.start = r.due }
+            return true
+        }) { markEveryChanged(key) }
+        refresh(force: true)
+    }
+    /// 清除开始时间：周期提醒必须有开始时间，一并关闭
+    @objc func itemClearStart() {
+        editItemLine(menuHint, menuTaskKey) { L in
+            guard L.kind == .todo else { return true }
+            L.hasStart = false; L.start = 0; L.repeatSec = 0; L.paused = false
+            if !L.hasDue { L.showDate = false }
+            return true
+        }
+        refresh(force: true)
     }
     @objc func itemDueDisplay() { toggleItemDueDisplay(menuHint, menuTaskKey); refresh(force: true) }
     @objc func itemDelete() {
@@ -2540,7 +2610,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let dlg = DueDialog(heading: isCd ? "修改倒计时" : (L.hasDue ? "修改截止时间" : "设置截止时间"),
                             sub: isCd ? "" : processPlaceholders(trimmed(L.text)),
                             askName: isCd, name: L.text,
-                            due: L.paused ? now + L.pauseLeft : ((L.hasDue && L.due > now) ? L.due : now + 25 * 60),
+                            due: (L.hasDue && L.due > now) ? L.due : now + 25 * 60,
                             repeatSec: L.repeatSec, repeatChecked: L.repeatSec > 0, mode: cfg.dueInputMode)
         guard let r = dlg.run() else { return }
         cfg.dueInputMode = dlg.mode
@@ -2548,8 +2618,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let ok = editItemLine(idx, key) { E in
             guard E.kind == .todo || E.kind == .countdown else { return true }
             if E.kind == .countdown { E.text = r.name }
-            E.hasDue = true; E.due = r.due; E.repeatSec = r.repeatSec; E.paused = false
-            E.cd = dlg.mode == 1   // 「剩余时长」页设定的是倒计时（可暂停）；「截止时间」页设定的是固定日期
+            E.hasDue = true; E.due = r.due; E.repeatSec = r.repeatSec
+            E.cd = dlg.mode == 1   // 「剩余时长」页设定的是倒计时；「截止时间」页设定的是固定日期
             newKey = itemKey(E)
             return true
         }
@@ -2589,15 +2659,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         for i in dueMeta.indices { dueMeta[i].seen = false }
         var metaChanged = false, fileChanged = false
         var fires: [(key: String, title: String, detail: String, offer: AlertOffer, span: Int, due: Int)] = []
-        // 截止前的周期提醒发出后 20 秒内没点「继续提醒」：去掉该条目的 _EVERY，不再周期提醒
-        // （没有截止日期的长期周期提醒不走这条：它一直提醒，直到完成或在菜单里关闭）
-        if !ui.pingKey.isEmpty && Date().timeIntervalSince(ui.pingAt) >= alertRestartSec {
-            if let idx = findItemLine(lines, -1, ui.pingKey) {
-                var P = parseLine(lines[idx])
-                if P.repeatSec > 0 && P.hasDue { P.repeatSec = 0; lines[idx] = formatLine(P); fileChanged = true }
-            }
-            ui.pingKey = ""
-        }
         func meta(_ key: String, _ due: Int) -> Int {
             if let i = dueMetaIndex(key, due) { dueMeta[i].seen = true; return i }
             dueMeta.append(DueMeta(due: due, setAt: now, fired: false, key: key, seen: true))
@@ -2605,9 +2666,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             return dueMeta.count - 1
         }
         // 智能浮现 / 到点提醒统筹各标记：
-        //   _OK 已完成、_PAUSE 倒计时已暂停 → 不提醒；
-        //   _HIDE 隐藏（自身隐藏，或所在分组隐藏且自身没有 _SHOW）→ 不浮现、到点也不提醒（静默记为已提醒，重复项照常顺延）；
-        //     例外：_EVERY 周期提醒（截止前的、无截止日期的长期周期提醒）隐藏了也照常提醒；暂停（_PAUSE）的一律不提醒；
+        //   _OK 已完成 → 不提醒；_PAUSE 只停周期提醒，截止时间照常提醒；
+        //   _HIDE 隐藏（自身隐藏，或所在分组隐藏且自身没有 _SHOW）→ 不浮现、到点也不提醒（静默记为已提醒）；
+        //     例外：_EVERY 周期提醒隐藏了也照常提醒；
         //   _FOLD 只是收起显示，照常提醒。
         var nextDue = 0, openItems = false
         var groupHidden: [(level: Int, hidden: Bool)] = []
@@ -2622,55 +2683,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             guard L.kind == .todo || L.kind == .countdown else { continue }
             let hidden = L.hide || (groupHidden.contains { $0.hidden } && !L.show)
             let key = itemKey(L)
-            if L.repeatSec > 0 && !lines[i].contains("_EVERY=") {   // 旧写法「/1h」→「_EVERY=1h」
+            if L.legacy {   // 旧写法（/1h、没有开始时间的 _EVERY、_PAUSE=剩余时长）→ 写回新写法
+                if !L.hasDue && L.repeatSec > 0, let ci = dueMetaIndex(key, dueCycle), dueMeta[ci].setAt > 0, dueMeta[ci].setAt <= now {
+                    L.start = dueMeta[ci].setAt   // 无截止日期的周期提醒：沿用 deadlines 文件里记下的周期锚点
+                }
                 lines[i] = formatLine(L); fileChanged = true
-            }
-            if L.paused {   // 暂停中：保留暂停时记下的总长
-                if let pi = dueMetaIndex(key, 0) { dueMeta[pi].seen = true }
-                continue
+                ui.lastPing[key] = everyLastPoint(L, now)   // 换算出来的周期点不当作新到的提醒
             }
             if !L.ok && !hidden { openItems = true }
-            // 没有截止日期 + _EVERY：长期周期提醒。锚点（设定或上一次提醒的时刻）存在 deadlines 文件里，
-            // 重启后接着按原来的节奏提醒；程序关着时错过的提醒不补（错过超过 1 分钟就顺延到下一个周期点）。
-            if !L.hasDue && L.kind == .todo && L.repeatSec > 0 && !L.ok {
-                let ci = meta(key, dueCycle)
-                var anchor = dueMeta[ci].setAt
-                if anchor <= 0 || anchor > now { anchor = now; dueMeta[ci].setAt = now; metaChanged = true }
-                if now - anchor >= L.repeatSec {
-                    let p = anchor + (now - anchor) / L.repeatSec * L.repeatSec   // 最近一个已到的周期点
-                    dueMeta[ci].setAt = p; metaChanged = true
-                    if now - p <= 60 {                       // 隐藏的也提醒
-                        fires.append((key, "周期提醒 · 每 " + formatSpanHuman(L.repeatSec), processPlaceholders(trimmed(L.text)), .cycle, 0, 0))
-                    }
+            // 周期提醒：从开始时间起每隔 _EVERY 提醒一次（提醒时刻 = 开始 + k × 间隔），有截止时间的到截止为止。
+            // 隐藏的也提醒，暂停（_PAUSE）的不提醒；程序关着时错过超过 1 分钟的不补。
+            if L.repeatSec > 0 && L.hasStart && !L.ok {
+                let p = everyLastPoint(L, now)
+                if ui.lastPing[key] == nil { ui.lastPing[key] = now - p <= 60 ? 0 : p }
+                if p > 0 && now - p <= 60 && ui.lastPing[key] != p && !L.paused && (!L.hasDue || p < L.due) {
+                    ui.lastPing[key] = p
+                    var detail = processPlaceholders(trimmed(L.text))
+                    if L.hasDue { detail += " · 截止 " + formatDueShort(L.due) }
+                    fires.append((key, "周期提醒 · 每 " + formatSpanHuman(L.repeatSec), detail, .cycle, 0, 0))
                 }
             }
             guard L.hasDue else { continue }
             let mi = meta(key, L.due)
             let fixedDate = L.kind == .todo && !L.cd
             if !L.ok && !hidden && L.due > now && (nextDue == 0 || L.due < nextDue) { nextDue = L.due }
-            // 截止日期 + _EVERY：截止前按周期提醒（提醒时刻 = 截止 − k × 间隔，且晚于设定时刻）；
-            // 每次提醒都要在 20 秒内点「继续提醒」，否则停止周期提醒。启动时错过超过 1 分钟的不补提醒。
-            if fixedDate && L.repeatSec > 0 && !L.ok && L.due > now {   // 隐藏的也提醒
-                let k = (L.due - now + L.repeatSec - 1) / L.repeatSec
-                let p = L.due - k * L.repeatSec
-                if p > dueMeta[mi].setAt && now - p <= 60 && ui.lastPing[key] != p {
-                    ui.lastPing[key] = p
-                    fires.append((key, "周期提醒 · 每 " + formatSpanHuman(L.repeatSec),
-                                  processPlaceholders(trimmed(L.text)) + " · 截止 " + formatDueShort(L.due), .keep, 0, 0))
-                }
-            }
             if L.ok || dueMeta[mi].fired || now < L.due { continue }
             dueMeta[mi].fired = true; metaChanged = true
             let name = processPlaceholders(trimmed(L.text))
             // 不再自动循环：到点时询问是否继续（20 秒内无人响应就不继续）
-            //   倒计时 → 「再计一轮」：时长 = _EVERY 间隔，或这一轮设定的总长；
+            //   倒计时 → 「再计一轮」：时长 = 开始 → 截止，或这一轮设定的总长；
             //   固定截止日期 → 「推迟」：按这一轮设定的时长（设定时刻 → 截止）顺延，未知时按 1 天
             let setAt = dueMeta[mi].setAt
             let round = (setAt > 0 && L.due > setAt) ? L.due - setAt : 0
+            let cycle = (L.hasStart && L.due > L.start) ? L.due - L.start : round
             var f: (key: String, title: String, detail: String, offer: AlertOffer, span: Int, due: Int)
-            if L.kind == .countdown { f = (key, name.isEmpty ? "倒计时结束" : name, "倒计时结束 · " + formatDueText(L.due), .restart, L.repeatSec > 0 ? L.repeatSec : round, L.due) }
+            if L.kind == .countdown { f = (key, name.isEmpty ? "倒计时结束" : name, "倒计时结束 · " + formatDueText(L.due), .restart, cycle, L.due) }
             else if fixedDate { f = (key, "截止时间到", name, .postpone, round >= 60 ? round : 86400, L.due) }
-            else { f = (key, "截止时间到", name, .restart, L.repeatSec > 0 ? L.repeatSec : round, L.due) }
+            else { f = (key, "截止时间到", name, .restart, cycle, L.due) }
             if hidden { continue }                       // 隐藏的条目：静默记为已提醒
             fires.append(f)
         }
@@ -2681,7 +2730,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if metaChanged { saveDueMeta() }
         nextOpenDue = nextDue; hasOpenItems = openItems
         for f in fires {
-            if f.offer == .keep { ui.pingKey = f.key; ui.pingAt = Date() }
             startAlert(f.title, f.detail, key: f.key, offer: f.offer, span: f.span, due: f.due)
         }
         updatePeek()
@@ -2693,12 +2741,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if task { v.append((.done, "完成")) }
         let left = alertRestartLeft()
         if left > 0 {
-            let label = ui.offer == .keep ? "继续提醒" : (ui.offer == .postpone ? "推迟 " : "再计 ") + formatSpanHuman(ui.restartSpan)
+            let label = (ui.offer == .postpone ? "推迟 " : "再计 ") + formatSpanHuman(ui.restartSpan)
             v.append((.restart, label + String(format: " · %02ds", left)))
         }
         if task && ui.offer == .postpone { v.append((.editDue, "改截止日期…")) }
-        else if task && ui.offer == .cycle { v.append((.stopEvery, "关闭周期提醒")) }
-        else if ui.offer != .keep && ui.offer != .cycle { v.append((.snooze, "+5 分钟")) }
+        else if ui.offer == .cycle { v.append((.stopEvery, "暂停提醒")) }
+        else { v.append((.snooze, "+5 分钟")) }
         v.append((.dismiss, "知道了"))
         return v
     }
@@ -2706,9 +2754,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     /// 「再计一轮 / 顺延」按钮还剩几秒（0 = 已过期或不提供）
     func alertRestartLeft() -> Int {
         guard ui.alertActive, ui.offer != .none, ui.offer != .cycle, !ui.alertTaskKey.isEmpty else { return 0 }
-        if ui.offer == .keep && ui.pingKey != ui.alertTaskKey { return 0 }
-        let start = ui.offer == .keep ? ui.pingAt : ui.alertStart
-        return max(0, Int(ceil(alertRestartSec - Date().timeIntervalSince(start))))
+        return max(0, Int(ceil(alertRestartSec - Date().timeIntervalSince(ui.alertStart))))
     }
 
     /// 「知道了」：不重复的独立倒计时到点后从文件里移除；任务保留截止时间（显示为已超时）
@@ -2730,22 +2776,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             return
         case .restart where !key.isEmpty && alertRestartLeft() > 0:
             let now = nowEpoch(), span = ui.restartSpan
-            if ui.offer == .keep {             // 周期提醒：继续，下一次照常提醒
-                ui.pingKey = ""
-            } else if ui.offer == .postpone {  // 固定截止日期：按同样的时长把截止日期推迟到将来
+            if ui.offer == .postpone {  // 固定截止日期：按同样的时长把截止日期推迟到将来
                 var nd = ui.restartDue > 0 ? ui.restartDue : now
                 while nd <= now { nd += span }
                 setItemDue(-1, key, nd)
-            } else {               // 倒计时：从现在起按同样的时长再计一轮
-                setItemDue(-1, key, now + span)
+            } else {               // 倒计时：从现在起按同样的时长再计一轮（有开始时间的一并移到现在）
+                setItemDue(-1, key, now + span, start: now)
             }
         case .editDue where !key.isEmpty:
             stopAlert()
             menuTaskKey = key; menuHint = -1
             itemSetDue()
             return
-        case .stopEvery where !key.isEmpty:   // 长期周期提醒：关闭
-            setItemEvery(-1, key, 0)
+        case .stopEvery where !key.isEmpty:   // 周期提醒：暂停（截止时间照常），可在右键菜单里继续
+            setItemEveryPaused(-1, key, true)
         case .snooze:
             if !key.isEmpty { setItemDue(-1, key, nowEpoch() + 300) }   // 截止时间改为 5 分钟后
         case .dismiss:
@@ -2759,7 +2803,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     func startAlert(_ title: String, _ detail: String, key: String, offer: AlertOffer = .none, span: Int = 0, due: Int = 0) {
         ui.alertTitle = title; ui.alertDetail = detail; ui.alertTaskKey = key
-        ui.offer = (offer == .keep || offer == .cycle || span > 0) ? offer : .none; ui.restartSpan = span; ui.restartDue = due
+        ui.offer = (offer == .cycle || span > 0) ? offer : .none; ui.restartSpan = span; ui.restartDue = due
         ui.alertStart = Date(); ui.shakeTimes = 0
         ui.alertActive = true
         peekActive = false; peekGlance = false   // 醒目提醒接管轻浮层

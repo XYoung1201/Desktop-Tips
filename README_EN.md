@@ -106,10 +106,13 @@ The **start** of a line sets its role; **trailing markers** set its state (any o
 | `_HIDE` | Hides the group (with everything in it) or the task |
 | `_SHOW` | (task/countdown) Stays visible even when its group is folded or hidden |
 | `@2026-12-31 18:00:00` | Deadline; a date alone means 23:59:59, minutes-only also works |
-| `_EVERY=1h` | Period (units `s` `m` `h` `d`): a fixed-date task reminds every period before its deadline; for a countdown it is the length of the next round; **a to-do with no deadline** reminds every period, indefinitely, until it is done or the reminder is turned off. The old `/1h` form is rewritten to `_EVERY=1h` |
-| `_CD` | (task) The deadline was set as a countdown (remaining time) and can be paused; task deadlines without it are fixed dates |
-| `_DATE` | The pill shows the deadline date instead of the time left (default) |
-| `_PAUSE=25m30s` | The countdown is paused, with the time left when it was paused (the line has no `@deadline` meanwhile); resuming recomputes the deadline from it |
+| `^2026-12-14 09:00:00` | Start time: periodic reminders count from here; a date alone means 00:00:00, and it may be in the past |
+| `_EVERY=1h` | Periodic reminder (units `s` `m` `h` `d`), **requires a start time**: reminds at start, start + 1h, start + 2h…; with a deadline it stops at the deadline, without one it keeps going until the item is done or the reminder is turned off |
+| `_CD` | (task) The deadline was set as a countdown (remaining time); task deadlines without it are fixed dates |
+| `_DATE` | The pill shows a date (the deadline, or the next periodic reminder) instead of the time left (default) |
+| `_PAUSE` | Pauses the periodic reminders only; the deadline still runs and still alerts. The next reminder is still computed from the start time, so resuming keeps the original rhythm |
+
+Old files still open: a `_EVERY` without a start time gets one (with a deadline, the latest "deadline − k × period" not after now, so the old reminder times are unchanged; without a deadline, the old rhythm is kept), `/1h` becomes `_EVERY=1h`, and a paused countdown `_PAUSE=25m30s` becomes a deadline of now + 25m30s.
 
 Example:
 
@@ -125,7 +128,7 @@ Example:
 ## Home _FOLD
 - Pay electricity @2026-11-30
 ##
-! Pomodoro @2026-11-27 15:25:00 /25m
+! Pomodoro @2026-11-27 15:25:00
 > {{DAYS_LEFT_YEAR}} days left this year
 ```
 
@@ -148,8 +151,8 @@ Task countdowns and standalone countdowns are one mechanism: **always stored as 
 - **Quick countdown**: presets from 5 to 90 minutes, also converted to a deadline.
 - **Display**: a thin ring pill shows time remaining; amber when near, coral when overdue. **Click the pill** to toggle between remaining time and the deadline itself.
 - **Display**: pills show the time left by default; click a pill or use right-click ▸ 截止时间 ▸ 显示为截止日期 to switch that task to its date (`_DATE`).
-- **Periodic reminders**: right-click a fixed-date task ▸ 截止时间 ▸ 周期提醒 to pick a period (`_EVERY=1h`). Each reminder before the deadline shows “继续提醒 · 20s”; if it is not clicked within 20 seconds the `_EVERY` is removed.
-- **Ongoing periodic reminders (no deadline)**: a to-do without a deadline can also get a period from right-click ▸ 截止时间 ▸ 周期提醒, or by writing `_EVERY=1d` at the end of the line (e.g. `- Vocabulary _EVERY=1d`). It reminds once per period from when the period was set (or first read), and keeps going until the item is checked off or the reminder is turned off. Its banner offers 完成 / 关闭周期提醒 / 知道了, with no 20-second limit, and ignoring it never removes the `_EVERY`. The schedule is kept in the `deadlines` file, so it survives restarts; reminders missed while the app was closed are skipped, not replayed. **Hidden** items (`_HIDE`, or inside a hidden group) still remind on their period (so do before-deadline periodic reminders); hiding only affects what the card shows. **Paused** items (`_PAUSE`) never remind. The web board's item menu can set or turn it off too.
+- **Start time and periodic reminders**: right-click a task ▸ 截止时间 ▸ 设置开始时间… (`^2026-12-14 09:00:00`, may be in the past), then pick a period under 周期提醒 (`_EVERY=1h`; with no start time yet, it starts now). It reminds once per period from the start time: up to the deadline if there is one, otherwise until done or turned off. The banner offers 完成 / 暂停提醒 / 知道了 and never removes the `_EVERY`; reminders missed while the app was closed are skipped. The pill shows the time to the deadline when there is one, otherwise the time to the next periodic reminder. **Pausing** (`_PAUSE`, from the menu or the banner) stops only the periodic reminders, not the deadline; the pill still counts to the next reminder with a pause symbol, and a click on it resumes. **Hidden** items still remind on their period.
+- Example: `- Thesis ^2026-12-14 09:00 @2026-12-20 18:00 _EVERY=1d` reminds daily at 9:00 until the deadline; `- Vocabulary ^2026-12-14 08:00 _EVERY=1d` reminds daily at 8:00. The web board's item menu can set the start time and period, or pause.
 - **On expiry**: the card comes to the front with a gentle shake and a banner. Nothing loops automatically any more: countdowns offer “再计 25分钟 · 20s” (another round of the same length), fixed-date tasks offer “推迟 X · 20s” (postpone by the last span) and “改截止日期…”. The timed button disappears after 20 seconds. A standalone countdown is removed on OK; a task keeps its deadline and shows as overdue.
 - **Stopwatches** are still per task (start / pause / restart / remove from the task menu; click the pill to pause/resume).
 
@@ -165,9 +168,9 @@ Countdowns from older versions are converted to deadlines on startup; the old al
 
 Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) are in the display-mode submenu. Expiry alerts bring the card to the front in every mode.
 
-**Pausing a countdown**: right-click a countdown → “暂停倒计时” pauses just that item; every other reminder keeps running. The line gets `_PAUSE=time-left` (e.g. `- Write report _PAUSE=25m30s`) instead of its `@deadline`, and its pill freezes with a pause symbol. “继续倒计时” (or a click on the pill) resumes it with the time that was left. Pausable items: standalone countdowns (`!` lines), tasks set from the “remaining time” page or a quick countdown (marked `_CD`). Tasks whose date was picked on the “deadline” page are **fixed dates**: they cannot be paused, only cleared (“取消截止日期”). The old global “pause reminders” is gone (`PauseUntil` in the config is ignored).
+**Pausing**: only periodic reminders pause (`_PAUSE`, see above); deadlines and countdowns are never paused and alert on time. The old paused countdown (`_PAUSE=25m30s`) is converted to a deadline when read; the old global “pause reminders” is gone (`PauseUntil` in the config is ignored).
 
-**What smart surfacing looks at**: `_OK` (done) and `_PAUSE` (paused) items never surface or alert; `_HIDE` items (hidden themselves, or in a hidden group without `_SHOW`) do not surface and do not alert when due, but `_EVERY` periodic reminders still pop up; `_FOLD` only collapses the display and still alerts. Periodic glances only happen while some visible, open, unpaused item exists.
+**What smart surfacing looks at**: `_OK` (done) items never surface or alert; `_PAUSE` only stops periodic reminders; `_HIDE` items (hidden themselves, or in a hidden group without `_SHOW`) do not surface and do not alert when due, but `_EVERY` periodic reminders still pop up; `_FOLD` only collapses the display and still alerts. Periodic glances only happen while some visible, open, unpaused item exists.
 
 **After checking an item**: “显示 → 勾选完成后” offers keep it in the list struck through (default) / play the completion effect then hide it (`_OK _HIDE`; “显示隐藏的条目” still shows it) / play the effect then delete the line.
 
@@ -177,7 +180,7 @@ Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) ar
 |---|---|
 | Click the circle before a todo | Toggle done (`_OK`) |
 | Click a group header | Fold / unfold |
-| Click a timer pill | Deadline: toggle remaining/deadline; paused countdown: resume; stopwatch: pause/resume |
+| Click a timer pill | Deadline / periodic reminder: toggle remaining/date; paused periodic reminder: resume; stopwatch: pause/resume |
 | Drag the card | Move it; position is saved |
 | Double-click the card | Edit the TODO file (macOS: built-in editor window, ⌘S to save; "用默认应用打开" still opens it in another app) |
 | Right-click | Menu; on a row, row-specific actions appear first |
@@ -186,7 +189,7 @@ Lead time (5 / 10 / 15 / 30 min) and periodic glance (30 / 45 / 60 min / off) ar
 
 All to-dos in the TODO file can be synced with **Apple Reminders** and **Google Tasks** (Google Assistant / Calendar reminders now live in Google Tasks). Each top-level group maps to a list of the same name (`## Work` ↔ "Work"); to-dos outside any group map to the `DesktopTip` list.
 
-**On macOS sync is one-way by default (`SyncOneWay: 1`): the local TODO file is the source of truth** and is never rewritten. Items in those lists that the TODO file lacks are **deleted** (including ones created on the phone), missing ones are added, and changed ones are restored. `_EVERY=` reminders are expanded into individual reminders for the next 10 days (at most 240 per item) on a rolling basis, so the iPhone rings on time; ticking one occurrence on the phone affects only that occurrence. Standalone countdowns (`!`) go to the default list: periods of a day or more are expanded the same way, shorter ones only show the round in progress. When a group is renamed or removed, the items the app created in the old list are removed, and the list too once empty. Other lists without a matching group are left alone, only items created by the app are deleted from the system default list, and an empty TODO file skips the sync.
+**On macOS sync is one-way by default (`SyncOneWay: 1`): the local TODO file is the source of truth** and is never rewritten. Items in those lists that the TODO file lacks are **deleted** (including ones created on the phone), missing ones are added, and changed ones are restored. `_EVERY=` reminders are expanded into individual reminders for the next 10 days (at most 240 per item) on a rolling basis, from the start time up to the deadline (which gets its own reminder), so the iPhone rings on time; paused ones keep only the deadline; ticking one occurrence on the phone affects only that occurrence. Standalone countdowns (`!`) go to the default list and expand the same way. When a group is renamed or removed, the items the app created in the old list are removed, and the list too once empty. Other lists without a matching group are left alone, only items created by the app are deleted from the system default list, and an empty TODO file skips the sync.
 
 Untick "单向同步（以本机为准）" in the sync menu for two-way merging (Google Tasks on Windows is always two-way). In two-way mode:
 

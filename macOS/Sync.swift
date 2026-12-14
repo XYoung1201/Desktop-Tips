@@ -233,11 +233,8 @@ func scanSyncBuckets(_ lines: [String], defaultList: String) -> [SyncBucket] {
 func applyLocalOps(_ lines: [String], _ ops: [SyncLocalOp]) -> [String] {
     func fill(_ L: inout LineInfo, _ v: SyncValues) {
         L.text = syncCleanText(v.title); L.ok = v.done
-        if v.due > 0 { L.hasDue = true; L.due = v.due; L.paused = false }
-        else if !L.paused {
-            if L.hasDue { L.repeatSec = 0 }   // 远端清掉了截止日期：截止前的周期提醒随之取消；原本就没有日期的长期周期提醒保留
-            L.hasDue = false; L.cd = false
-        }
+        if v.due > 0 { L.hasDue = true; L.due = v.due }
+        else { L.hasDue = false; L.cd = false }   // 远端清掉了截止日期：开始时间与周期提醒保留
     }
     var updates: [Int: SyncValues] = [:], deletes = Set<Int>(), adds: [Int: [String]] = [:]
     for op in ops {
@@ -765,16 +762,14 @@ final class ReminderSync {
         for b in buckets {
             desired[b.name] = b.items.flatMap { it -> [MirrorItem] in
                 let L = parseLine(lines[it.line])
-                let key = itemKey(L)
-                let setAt = meta.first { $0.due == dueCycle && $0.key == key }?.setAt ?? 0
-                return mirrorExpand(MirrorSource(title: it.text, done: it.done, due: it.due, every: L.repeatSec, paused: L.paused, setAt: setAt), now: now)
+                return mirrorExpand(MirrorSource(title: it.text, done: it.done, due: it.due, every: L.repeatSec, paused: L.paused, start: L.hasStart ? L.start : 0), now: now)
             }
         }
         // 独立倒计时（! 行）不属于任何分组：放进默认列表
         for raw in lines {
             let L = parseLine(raw), t = syncCleanText(L.text)
             guard L.kind == .countdown, !t.isEmpty, !t.contains("{{") else { continue }
-            desired[c.syncList, default: []] += mirrorExpand(MirrorSource(title: t, done: L.ok, due: L.hasDue ? L.due : 0, every: L.repeatSec, paused: L.paused, countdown: true), now: now)
+            desired[c.syncList, default: []] += mirrorExpand(MirrorSource(title: t, done: L.ok, due: L.hasDue ? L.due : 0, every: L.repeatSec, paused: L.paused, start: L.hasStart ? L.start : 0, countdown: true), now: now)
         }
         // 以前同步过、分组已改名或删除的列表：只收走本程序建的条目
         let known = Set(buckets.map { $0.name })

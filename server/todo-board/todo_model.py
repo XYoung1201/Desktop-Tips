@@ -22,13 +22,14 @@ def format_due(e: int) -> str:
 _DUE_RE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T\t]+(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?)?$")
 
 
-def parse_due(t: str):
+def parse_due(t: str, day_start: bool = False):
+    """只写日期时：截止时间取 23:59:59，开始时间（day_start）取 00:00:00。"""
     m = _DUE_RE.match(t.strip())
     if not m:
         return None
     y, mo, d = int(m[1]), int(m[2]), int(m[3])
     if m[4] is None:
-        h, mi, s = 23, 59, 59
+        h, mi, s = (0, 0, 0) if day_start else (23, 59, 59)
     else:
         h, mi, s = int(m[4]), int(m[5]), int(m[6] or 0)
     try:
@@ -93,6 +94,17 @@ def _strip_due(s: str):
     return s[:at].rstrip(), d
 
 
+def _strip_start(s: str):
+    s = s.rstrip()
+    at = s.rfind("^")
+    if at < 0 or (at > 0 and s[at - 1] not in " \t"):
+        return s, None
+    d = parse_due(s[at + 1:], True)
+    if d is None:
+        return s, None
+    return s[:at].rstrip(), d
+
+
 def _strip_flags(body: str, L: dict, allow_ok: bool, allow_due: bool, allow_fold: bool) -> str:
     changed = True
     while changed:
@@ -119,25 +131,35 @@ def _strip_flags(body: str, L: dict, allow_ok: bool, allow_due: bool, allow_fold
             body, hit = _strip_token(body, "_DATE")
             if hit:
                 L["show_date"] = True; changed = True; continue
-        if allow_due and not L["repeat"] and L["due"] is None:
+        if not allow_due:
+            continue
+        if not L["paused"]:
+            body, hit = _strip_token(body, "_PAUSE")
+            if hit:
+                L["paused"] = True; changed = True; continue
+        if not L["repeat"]:
             tok, rest = _last_tok(body)
             if tok.startswith("_EVERY="):
                 v = parse_span(tok[7:])
                 if v:
                     L["repeat"] = v; body = rest; changed = True; continue
-        if allow_due and not L["paused"] and L["due"] is None:
+        if not L["paused"]:
             tok, rest = _last_tok(body)
-            if tok.startswith("_PAUSE="):
+            if tok.startswith("_PAUSE="):   # 旧写法：暂停中的倒计时及剩余时长
                 v = parse_span(tok[7:])
                 if v:
-                    L["paused"] = True; L["pause_left"] = v; L["cd"] = True
+                    L["paused"] = True; L["pause_left"] = v
                     body = rest; changed = True; continue
-        if allow_due and L["paused"] and not L["repeat"]:
+        if L["start"] is None:
+            body2, st = _strip_start(body)
+            if st is not None:
+                L["start"] = st; body = body2; changed = True; continue
+        if L["paused"] and not L["repeat"]:
             tok, rest = _last_tok(body)
             r = parse_repeat(tok)
             if r:
                 L["repeat"] = r; body = rest; changed = True; continue
-        if allow_due and L["due"] is None and not L["paused"]:
+        if L["due"] is None:
             tmp = body
             tok, rest = _last_tok(tmp)
             rep = parse_repeat(tok)
@@ -146,7 +168,7 @@ def _strip_flags(body: str, L: dict, allow_ok: bool, allow_due: bool, allow_fold
             tmp, due = _strip_due(tmp)
             if due is not None:
                 L["due"] = due
-                if rep:
+                if rep and not L["repeat"]:
                     L["repeat"] = rep
                 body = tmp; changed = True; continue
     return body
@@ -154,7 +176,7 @@ def _strip_flags(body: str, L: dict, allow_ok: bool, allow_due: bool, allow_fold
 
 def parse_line(raw: str) -> dict:
     L = {"kind": "blank", "text": "", "ok": False, "hide": False, "fold": False, "show": False,
-         "level": 0, "due": None, "repeat": 0, "cd": False, "paused": False, "pause_left": 0, "show_date": False}
+         "level": 0, "due": None, "start": None, "repeat": 0, "cd": False, "paused": False, "pause_left": 0, "show_date": False}
     s = raw.rstrip()
     t = s.lstrip(" \t")
     if not t:
@@ -177,7 +199,7 @@ def parse_line(raw: str) -> dict:
     if t[0] == "!":
         C = dict(L)
         body = _strip_flags(t[1:].strip(), C, True, True, False)
-        if C["due"] is not None or C["paused"]:
+        if C["due"] is not None or C["pause_left"]:   # 旧文件里暂停中的倒计时没有 @截止时间
             C["kind"] = "countdown"
             C["text"] = body.strip()
             return C
@@ -349,15 +371,17 @@ def diff_events(old_text: str, new_text: str, ts: int, rev: int, src: str) -> li
             ev.append(_ev(ts, rev, src, "complete", n, due=n["due"] or o["due"]))
         elif o["ok"] and not n["ok"]:
             ev.append(_ev(ts, rev, src, "reopen", n))
+        if o["paused"] != n["paused"] and n["repeat"]:   # _PAUSE 只暂停周期提醒
+            ev.append(_ev(ts, rev, src, "pause" if n["paused"] else "resume", n, repeat=n["repeat"]))
         if o["due"] != n["due"]:
             if n["due"] is None:
-                if n["paused"] and not o["paused"]:
-                    ev.append(_ev(ts, rev, src, "pause", n, left=n["pause_left"], prev_due=o["due"]))
+                if o["pause_left"] or n["pause_left"]:
+                    pass   # 旧写法换算（_PAUSE=剩余时长 → 截止时间）不算改动
                 else:
                     ev.append(_ev(ts, rev, src, "due_clear", n, prev_due=o["due"]))
             elif o["due"] is None:
-                ev.append(_ev(ts, rev, src, "resume" if o["paused"] else "due_set", n, due=n["due"],
-                              repeat=n["repeat"] or None))
+                if not o["pause_left"]:
+                    ev.append(_ev(ts, rev, src, "due_set", n, due=n["due"], repeat=n["repeat"] or None))
             else:
                 rep = n["repeat"] or o["repeat"]
                 d = n["due"] - o["due"]
