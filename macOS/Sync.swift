@@ -1,4 +1,5 @@
 // Sync.swift — 提醒事项同步：TODO.txt 的「## 提醒事项」分组 ↔ 苹果提醒事项（EventKit）↔ Google Tasks（OAuth）。
+// 默认单向（cfg.syncOneWay）：以本机 TODO 为准，远端多删少补，见 Mirror.swift；关掉后为双向三方合并，
 // 合并算法与 Windows 版共用的 SyncEngine.h 完全一致（这里是 Swift 版）。
 import Cocoa
 import EventKit
@@ -607,8 +608,9 @@ final class ReminderSync {
         }
         let a = c.syncApple ? apple : nil
         let g = (c.syncGoogle && googleSignedIn) ? google : nil
+        let meta = dueMeta   // 周期锚点：只在主线程读
         queue.async { [weak self] in
-            let err = self?.run(c, a, g) ?? ""
+            let err = (c.syncOneWay ? self?.runOneWay(c, a, g, meta) : self?.run(c, a, g)) ?? ""
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.running = false
@@ -746,6 +748,121 @@ final class ReminderSync {
         return errors.joined(separator: "；")
     }
 
+    /// 单向：以 TODO 文件为准，让各列表与本地完全一致（多余的删、缺少的加、改过的还原），从不改写 TODO 文件。
+    /// 周期提醒展开成未来 mirrorDays 天的单次提醒，每次同步滚动增删。
+    func runOneWay(_ c: Config, _ apple: AppleReminders?, _ google: GoogleTasks?, _ meta: [DueMeta]) -> String {
+        guard let data = FileManager.default.contents(atPath: c.todoPath) else { return "读不到 TODO 文件" }
+        let lines = splitLines(decodeText(data))
+        let buckets = scanSyncBuckets(lines, defaultList: c.syncList)
+        let allRecords = loadSyncRecords()
+        // 文件是空的（网盘占位、写到一半）时不动远端，免得把提醒全删了
+        if buckets.allSatisfy({ $0.items.isEmpty }) && !allRecords.isEmpty { return "TODO 文件里没有待办，已跳过同步" }
+
+        let now = nowEpoch()
+        let dayStart = Int(Calendar.current.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(now))).timeIntervalSince1970)
+        var errors: [String] = [], opFailed = false
+        var desired: [String: [MirrorItem]] = [:]
+        for b in buckets {
+            desired[b.name] = b.items.flatMap { it -> [MirrorItem] in
+                let L = parseLine(lines[it.line])
+                let key = itemKey(L), due = L.hasDue ? L.due : dueCycle
+                let setAt = meta.first { $0.due == due && $0.key == key }?.setAt ?? 0
+                return mirrorExpand(MirrorSource(title: it.text, done: it.done, due: it.due, every: L.repeatSec, paused: L.paused, setAt: setAt), now: now)
+            }
+        }
+        // 以前同步过、分组已改名或删除的列表：只收走本程序建的条目
+        let known = Set(buckets.map { $0.name })
+        var names = buckets.map { $0.name }
+        for r in allRecords where !known.contains(r.list) && !names.contains(r.list) { names.append(r.list) }
+        func tracked(_ list: String, _ side: Int) -> Set<String> {
+            Set(allRecords.filter { $0.list == list }.map { $0.ids[side] }.filter { !$0.isEmpty })
+        }
+        var newRecords: [SyncRecord] = []
+        func record(_ v: MirrorItem, _ id: String, _ side: Int, _ list: String) {
+            var r = SyncRecord(text: v.title, done: v.done, due: v.due, list: list)
+            r.ids[side] = id
+            newRecords.append(r)
+        }
+
+        if let apple {
+            if apple.requestAccess() {
+                var cals: [String: EKCalendar] = [:]
+                for cal in apple.store.calendars(for: .reminder) where names.contains(cal.title) && cals[cal.title] == nil { cals[cal.title] = cal }
+                var items: [String: [EKReminder]] = [:]
+                if !cals.isEmpty { for r in apple.fetch(Array(cals.values)) { items[r.calendar?.title ?? "", default: []].append(r) } }
+                let systemDefault = apple.store.defaultCalendarForNewReminders()?.calendarIdentifier
+                var changed = false
+                for name in names {
+                    let want = desired[name] ?? []
+                    if cals[name] == nil && !want.isEmpty {
+                        do { cals[name] = try apple.createCalendar(name) } catch { errors.append("苹果提醒事项：" + errText(error)); opFailed = true }
+                    }
+                    guard let cal = cals[name] else { continue }
+                    var byId: [String: EKReminder] = [:]
+                    let remote = (items[name] ?? []).map { r -> MirrorRemote in
+                        byId[r.calendarItemIdentifier] = r
+                        return MirrorRemote(id: r.calendarItemIdentifier, title: syncCleanText(r.title ?? ""), done: r.isCompleted, due: AppleReminders.due(of: r))
+                    }
+                    let mine = tracked(name, sideApple)
+                    let onlyMine = !known.contains(name) || cal.calendarIdentifier == systemDefault
+                    let plan = planMirror(desired: want, remote: remote, now: now, dayStart: dayStart,
+                                          sameDue: { syncSameDue(sideApple, $0, $1) }, canDelete: { !onlyMine || mine.contains($0) })
+                    for k in plan.keep { record(k.item, k.id, sideApple, name) }
+                    for op in plan.ops {
+                        do {
+                            switch op {
+                            case .add(let v):
+                                let r = EKReminder(eventStore: apple.store)
+                                r.calendar = cal
+                                apple.fill(r, SyncValues(title: v.title, done: v.done, due: v.due))
+                                try apple.store.save(r, commit: false)
+                                record(v, r.calendarItemIdentifier, sideApple, name)
+                            case .update(let id, let v):
+                                guard let r = byId[id] else { continue }
+                                apple.fill(r, SyncValues(title: v.title, done: v.done, due: v.due))
+                                try apple.store.save(r, commit: false)
+                            case .delete(let id):
+                                guard let r = byId[id] else { continue }
+                                try apple.store.remove(r, commit: false)
+                            }
+                            changed = true
+                        } catch { errors.append("写入提醒事项失败：\(error.localizedDescription)"); opFailed = true }
+                    }
+                }
+                if changed { do { try apple.store.commit() } catch { errors.append("保存提醒事项失败：\(error.localizedDescription)"); opFailed = true } }
+            } else {
+                errors.append("没有「提醒事项」权限：请在 系统设置 → 隐私与安全性 → 提醒事项 中允许 DesktopTip"); opFailed = true
+            }
+        }
+
+        if let google {
+            do {
+                var lists = try google.lists()
+                for name in names {
+                    // Google 只存日期：同一条周期提醒一天只留一次
+                    var seen = Set<String>()
+                    let want = (desired[name] ?? []).filter { !$0.occurrence || seen.insert("\(syncDayKey($0.due))\t\($0.title)").inserted }
+                    if lists[name] == nil && !want.isEmpty { lists[name] = try google.createList(name) }
+                    guard let list = lists[name] else { continue }
+                    let remote = try google.tasks(list).map { MirrorRemote(id: $0.id, title: $0.title, done: $0.done, due: $0.due) }
+                    let mine = tracked(name, sideGoogle), onlyMine = !known.contains(name)
+                    let plan = planMirror(desired: want, remote: remote, now: now, dayStart: dayStart,
+                                          sameDue: { syncSameDue(sideGoogle, $0, $1) }, canDelete: { !onlyMine || mine.contains($0) })
+                    for k in plan.keep { record(k.item, k.id, sideGoogle, name) }
+                    for op in plan.ops {
+                        switch op {
+                        case .add(let v): record(v, try google.add(list, SyncValues(title: v.title, done: v.done, due: v.due)), sideGoogle, name)
+                        case .update(let id, let v): try google.update(list, id, SyncValues(title: v.title, done: v.done, due: v.due))
+                        case .delete(let id): try google.delete(list, id)
+                        }
+                    }
+                }
+            } catch { errors.append(errText(error)); opFailed = true }
+        }
+        if !opFailed { saveSyncRecords(newRecords) }
+        return errors.joined(separator: "；")
+    }
+
     // MARK: Google 登录 / 退出
 
     func signIn(_ done: @escaping (String?) -> Void) {
@@ -792,7 +909,7 @@ final class SyncSettingsDialog: NSObject {
     override init() {
         super.init()
         alert.messageText = "同步设置"
-        alert.informativeText = "提醒事项 / Google Tasks：TODO.txt 里每个一级分组（## 名称）对应同名列表，不在分组里的待办对应下面的默认列表；Google 需要你自己的 OAuth 客户端（桌面应用类型），步骤见 README。网页看板：整个 TODO 文件与服务器上的看板页面双向同步，令牌在服务器数据目录的 token 文件里。"
+        alert.informativeText = "提醒事项 / Google Tasks：TODO.txt 里每个一级分组（## 名称）对应同名列表，不在分组里的待办对应下面的默认列表。单向时以本机 TODO 为准，这些列表里多余的条目会被删除；Google 需要你自己的 OAuth 客户端（桌面应用类型），步骤见 README。网页看板：整个 TODO 文件与服务器上的看板页面同步，令牌在服务器数据目录的 token 文件里。"
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "保存并登录 Google")
         alert.addButton(withTitle: "取消")
@@ -838,7 +955,8 @@ final class SyncSettingsDialog: NSObject {
 //
 // 整个 TODO 文件与服务器双向同步：本地保存上次同步后的全文（base）与版本号；
 // 本地有改动就连同 base 的版本号一起提交，服务器做三方合并后返回最新全文，本地再写回。
-// 与 Windows 版（DesktopTip.cpp 的 RunBoardSync）同一协议、同一状态文件格式（第一行版本号，其后为全文）。
+// 单向（默认）：本机全文原样覆盖看板，不写回本地；看板收到 mirror 标记后变为只读。
+// 与 Windows 版（DesktopTip.cpp 的 RunBoardSync / RunBoardMirror）同一协议、同一状态文件格式（第一行版本号，其后为全文）。
 
 let boardStateURL = supportDir.appendingPathComponent("board")
 
@@ -872,10 +990,11 @@ final class BoardSync {
         guard enabled else { return }
         if running { pending = true; return }
         running = true
-        let path = cfg.todoPath, url = cfg.boardURL, token = cfg.boardToken
+        let path = cfg.todoPath, url = cfg.boardURL, token = cfg.boardToken, oneWay = cfg.syncOneWay
         queue.async { [weak self] in
             var retry = false, wrote = false
-            let err = BoardSync.run(path: path, url: url, token: token, retry: &retry, wrote: &wrote)
+            let err = oneWay ? BoardSync.runOneWay(path: path, url: url, token: token)
+                             : BoardSync.run(path: path, url: url, token: token, retry: &retry, wrote: &wrote)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.running = false
@@ -903,25 +1022,48 @@ final class BoardSync {
         try? ("\(rev)\n" + base).write(to: boardStateURL, atomically: true, encoding: .utf8)
     }
 
-    /// 后台执行；返回错误说明（空 = 成功）
-    static func run(path: String, url: String, token: String, retry: inout Bool, wrote: inout Bool) -> String {
-        guard url.hasPrefix("https://"), let endpoint = URL(string: url + "/api/sync") else { return "网页看板地址应以 https:// 开头" }
-        guard let data = FileManager.default.contents(atPath: path) else { return "读不到 TODO 文件" }
-        let local = normalize(data)
-        let (rev, base) = loadState()
-        let changed = rev == 0 || local != base
+    /// 提交一次（text 为 nil 只取当前全文）；失败时 err 非空
+    static func post(_ url: String, _ token: String, baseRev: Int, text: String?, mirror: Bool) -> (rev: Int, text: String, err: String) {
+        guard url.hasPrefix("https://"), let endpoint = URL(string: url + "/api/sync") else { return (0, "", "网页看板地址应以 https:// 开头") }
         let deadlines = FileManager.default.contents(atPath: duesURL.path).map { decodeText($0) } ?? ""
-        var body: [String: Any] = ["base_rev": rev, "device": "mac", "deadlines": deadlines]
-        body["text"] = changed ? (local as Any) : NSNull()
+        var body: [String: Any] = ["base_rev": baseRev, "device": "mac", "deadlines": deadlines, "mirror": mirror]
+        body["text"] = text.map { $0 as Any } ?? NSNull()
         var req = URLRequest(url: endpoint, timeoutInterval: 30)
         req.httpMethod = "POST"
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let r = httpSync(req)
-        if r.status == 401 { return "网页看板令牌无效" }
-        guard (200..<300).contains(r.status) else { return r.error ?? "网页看板请求失败（HTTP \(r.status)）" }
-        guard let j = jsonObject(r.data), let newRev = j["rev"] as? Int, let remote = j["text"] as? String else { return "网页看板返回的内容无法识别" }
+        if r.status == 401 { return (0, "", "网页看板令牌无效") }
+        guard (200..<300).contains(r.status) else { return (0, "", r.error ?? "网页看板请求失败（HTTP \(r.status)）") }
+        guard let j = jsonObject(r.data), let rev = j["rev"] as? Int, let remote = j["text"] as? String else { return (0, "", "网页看板返回的内容无法识别") }
+        return (rev, remote, "")
+    }
+
+    /// 单向：取看板当前版本，与本机不同就以它为基准提交本机全文（基准 = 最新版，服务器不会合并，直接采用）
+    static func runOneWay(path: String, url: String, token: String) -> String {
+        guard let data = FileManager.default.contents(atPath: path) else { return "读不到 TODO 文件" }
+        let local = normalize(data)
+        if trimmed(local).isEmpty { return "TODO 文件是空的，已跳过同步" }
+        var r = post(url, token, baseRev: 0, text: nil, mirror: true)
+        for _ in 0..<3 where r.err.isEmpty && r.text != local {   // 期间又有人提交：以新版本为基准再来
+            r = post(url, token, baseRev: r.rev, text: local, mirror: true)
+        }
+        if !r.err.isEmpty { return r.err }
+        if r.text != local { return "网页看板暂时无法与本机一致，稍后重试" }
+        saveState(r.rev, local)
+        return ""
+    }
+
+    /// 双向：后台执行；返回错误说明（空 = 成功）
+    static func run(path: String, url: String, token: String, retry: inout Bool, wrote: inout Bool) -> String {
+        guard let data = FileManager.default.contents(atPath: path) else { return "读不到 TODO 文件" }
+        let local = normalize(data)
+        let (rev, base) = loadState()
+        let changed = rev == 0 || local != base
+        let r = post(url, token, baseRev: rev, text: changed ? local : nil, mirror: false)
+        if !r.err.isEmpty { return r.err }
+        let newRev = r.rev, remote = r.text
         if remote != local {
             // 写回前再确认文件没有被改过；改过就下一轮再合并
             guard let now = FileManager.default.contents(atPath: path), normalize(now) == local else { retry = true; return "" }

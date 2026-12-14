@@ -314,7 +314,7 @@ footer{margin-top:48px;color:var(--ink-3);font-size:12.5px;display:flex;gap:16px
     <div>
       <div class="eyebrow" id="heroDate">—</div>
       <h1><em id="heroLine">你好</em>，<br>把重要的事做完。</h1>
-      <p class="sub" id="heroSub">这里与桌面上的 DesktopTip 卡片实时双向同步：在电脑上勾选、改截止时间，这里随之更新；在这里编辑，也会写回电脑上的 TODO 文件。</p>
+      <p class="sub" id="heroSub">这里与桌面上的 DesktopTip 卡片同步：在电脑上勾选、改截止时间，这里随之更新。</p>
       <div class="metas" id="metas"></div>
     </div>
     <div class="today" id="todayCard">
@@ -643,11 +643,19 @@ async function loadAll() {
   applyState(st); S.events = ev.events || []; S.versions = vs.versions || [];
   S.online = true; renderAll();
 }
-function applyState(st) { S.rev = st.rev; S.text = st.text || ""; S.updated = st.updated; S.src = st.src; S.dues = st.dues || []; S.doc = parseDoc(S.text); }
+function applyState(st) { S.rev = st.rev; S.text = st.text || ""; S.updated = st.updated; S.src = st.src; S.dues = st.dues || []; S.doc = parseDoc(S.text); applyMirror(st.mirror); }
+/* 单向同步：内容以电脑为准，网页只读（服务器也会拒绝网页提交） */
+function applyMirror(on) {
+  S.mirror = !!on; S.editable = !!S.token && !S.mirror;
+  const b = $("#lockBtn"); b.classList.toggle("on", S.editable);
+  b.innerHTML = `${icon(S.editable ? "unlock" : "lock")}<span>${S.mirror ? "以电脑为准" : S.editable ? "可编辑" : "只读"}</span>`;
+  b.title = S.mirror ? "单向同步中：请在电脑上的 DesktopTip 里修改" : "输入令牌后可在网页上编辑";
+}
 async function poll() {
   try {
     const st = await getJSON("state?rev=" + S.rev);
     S.online = true;
+    if (st.same && S.mirror !== !!st.mirror) { applyMirror(st.mirror); renderAll(); }
     if (!st.same) {
       const [ev, vs] = await Promise.all([getJSON("events"), getJSON("versions")]);
       applyState(st); S.events = ev.events || []; S.versions = vs.versions || [];
@@ -664,6 +672,7 @@ async function pushText(text, what) {
     body: JSON.stringify({ base_rev: S.rev, text, device: "web" }),
   });
   if (r.status === 401) { setToken(""); toast("令牌已失效，请重新输入"); return; }
+  if (r.status === 409) { applyMirror(true); renderAll(); toast("单向同步中：请在电脑上修改"); return; }
   if (!r.ok) { toast("保存失败（HTTP " + r.status + "）"); return; }
   const j = await r.json();
   S.rev = j.rev; S.text = j.text; S.doc = parseDoc(S.text); S.updated = now(); S.src = "web";
@@ -1272,13 +1281,13 @@ async function checkToken(tok) {
   try { const r = await fetch(API + "auth", { headers: { Authorization: "Bearer " + tok }, cache: "no-store" }); return r.ok; } catch { return false; }
 }
 function setToken(tok) {
-  S.token = tok; S.editable = !!tok;
+  S.token = tok;
   if (tok) localStorage.setItem("todoBoardToken", tok); else localStorage.removeItem("todoBoardToken");
-  $("#lockBtn").classList.toggle("on", S.editable);
-  $("#lockBtn").innerHTML = `${icon(S.editable ? "unlock" : "lock")}<span>${S.editable ? "可编辑" : "只读"}</span>`;
+  applyMirror(S.mirror);
   renderAll();
 }
 $("#lockBtn").onclick = () => {
+  if (S.mirror) { toast("单向同步中：内容以电脑上的 DesktopTip 为准，请在电脑上修改"); return; }
   if (S.editable) {
     modal(`<h4>退出编辑</h4><p>这台浏览器将不再保存令牌，页面回到只读。</p><div class="act"><button class="btn" data-x>取消</button><button class="btn pri" data-ok>退出编辑</button></div>`, m => {
       $("[data-x]", m).onclick = closeModal; $("[data-ok]", m).onclick = () => { closeModal(); setToken(""); };
