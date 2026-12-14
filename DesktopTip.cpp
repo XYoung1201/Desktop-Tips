@@ -288,7 +288,8 @@ static const int PEEK_HOVER_ALPHA = 46; // 鼠标停在轻浮层上时
 static const int PEEK_GLANCE_SEC = 8;
 static const int kSurfaceLeadOpts[] = { 5, 10, 15, 30 };
 static const int kSurfaceEveryOpts[] = { 30, 45, 60, 0 };
-// 暂停按条目进行，只暂停周期提醒（_EVERY）：行尾写一个不带时长的 `_PAUSE`，截止时间照常走、照常提醒；
+// 暂停按条目进行：倒计时（独立倒计时 `!`、带 _CD 或重复间隔的任务）可暂停，
+//   —— 以上是旧版说明。现在暂停只针对周期提醒（_EVERY）：行尾写一个不带时长的 `_PAUSE`，截止时间照常走、照常提醒；
 //   下一次周期提醒的时刻仍按开始时间推算。旧版的 `_PAUSE=25m30s`（暂停中的倒计时）读入时换算成截止时间。
 //   旧版的全局「暂停提醒」（配置键 PauseUntil）已移除。
 // 勾选完成后的处理（配置键 CompleteAction）：0 = 保留并划掉，1 = 完成特效后隐藏（_OK _HIDE），2 = 完成特效后删除该行
