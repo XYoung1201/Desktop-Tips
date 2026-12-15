@@ -884,8 +884,7 @@ final class UIState {
     var offer = AlertOffer.none  // 横幅上限时 20 秒的选项
     var restartSpan = 0          // 再计一轮 / 推迟的时长（秒）
     var restartDue = 0           // 到点的那个截止时间（推迟时以它为起点）
-    var pingKey = ""             // 刚发出周期提醒、等用户点「继续提醒」的条目；20 秒无响应就给它加上 _PAUSE
-    var pingAt = Date()
+    var alertLoop = false        // .restart：有开始时间的倒计时，20 秒不操作自动再计一轮
     var lastPing: [String: Int] = [:]   // 各条目最近一次周期提醒的时刻
     var alertStart = Date()
     var shaking = false
@@ -904,7 +903,12 @@ let ui = UIState()
 
 enum BannerAction { case done, snooze, dismiss, restart, editDue, stopEvery }
 /// 倒计时「再计一轮」/ 截止日期「推迟」/ 周期提醒「继续提醒」
-enum AlertOffer { case none, restart, postpone, cycle }   // cycle：周期提醒（完成 / 继续提醒 · 20s / 知道了）
+// 提醒横幅上限时 20 秒的选项（20 秒不操作时的默认做法见 expireAlertOffer）：
+//   cycle    周期提醒：「继续提醒 · 20s / 不再提醒」，默认继续（不再提醒 = 加 _PAUSE）；
+//   restart  倒计时到点：有开始时间的「继续提醒 · 20s / 不再提醒」，默认自动再计一轮（循环）；
+//            没有开始时间的「再计 X · 20s / +5 分钟 / 知道了」，默认不再计；
+//   postpone 固定截止日期到点：「确认 / 更新截止日期…」，默认关掉横幅、显示逾期。
+enum AlertOffer { case none, restart, postpone, cycle }
 
 /// 周期提醒的时刻改过（开始时间 / 间隔 / 继续）：当前已到的那个周期点不当作新的提醒
 func markEveryChanged(_ key: String) {
@@ -2272,6 +2276,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func tick() {
+        expireAlertOffer()
         checkDeadlines()
         refresh(force: taskTimers.contains { $0.running && !$0.countdown } || card.hasDuePill || ui.offer != .none)   // 有计时在走 / 「再计一轮」在倒数：每秒刷新
         if cfg.displayMode == 1 || ui.alertActive || peekActive { window.orderFrontRegardless() }
@@ -2336,6 +2341,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     timeTitle = "倒计时"
                     add(time, "修改倒计时…", #selector(itemSetDue))
                     submenu(time, "快速设定", quick)
+                    // 有开始时间的倒计时：到点后 20 秒不操作自动再计一轮（开始 → 截止的时长）
+                    time.addItem(.separator())
+                    add(time, L.hasStart ? "修改开始时间（\(formatDueShort(L.start))）…" : "设置开始时间（到点后自动循环）…", #selector(itemSetStart))
+                    if L.hasStart { add(time, "清除开始时间（不再循环）", #selector(itemClearStart)) }
                     if !pauseTitle.isEmpty { time.addItem(.separator()); add(time, pauseTitle, #selector(itemPauseEvery)) }
                     if L.hasDue { time.addItem(.separator()); add(time, L.showDate ? "显示为剩余时间" : "显示为截止日期", #selector(itemDueDisplay)) }
                 } else {
@@ -2641,7 +2650,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                             repeatSec: 0, repeatChecked: false, mode: 0, isStart: true)
         guard let r = dlg.run() else { return }
         if editItemLine(idx, key, { E in
-            if E.kind == .todo { E.hasStart = true; E.start = r.due }
+            if E.kind == .todo || E.kind == .countdown { E.hasStart = true; E.start = r.due }
             return true
         }) { markEveryChanged(key) }
         refresh(force: true)
@@ -2649,7 +2658,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     /// 清除开始时间：周期提醒必须有开始时间，一并关闭
     @objc func itemClearStart() {
         editItemLine(menuHint, menuTaskKey) { L in
-            guard L.kind == .todo else { return true }
+            guard L.kind == .todo || L.kind == .countdown else { return true }
             L.hasStart = false; L.start = 0; L.repeatSec = 0; L.paused = false
             if !L.hasDue { L.showDate = false }
             return true
@@ -2724,15 +2733,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let now = nowEpoch()
         for i in dueMeta.indices { dueMeta[i].seen = false }
         var metaChanged = false, fileChanged = false
-        var fires: [(key: String, title: String, detail: String, offer: AlertOffer, span: Int, due: Int)] = []
-        // 周期提醒发出后 20 秒内没点「继续提醒」：给该条目加上 _PAUSE（只暂停周期提醒，开始时间与周期都保留）
-        if !ui.pingKey.isEmpty && Date().timeIntervalSince(ui.pingAt) >= alertRestartSec {
-            if let idx = findItemLine(lines, -1, ui.pingKey) {
-                var P = parseLine(lines[idx])
-                if P.repeatSec > 0 && !P.paused && !P.ok { P.paused = true; lines[idx] = formatLine(P); fileChanged = true }
-            }
-            ui.pingKey = ""
-        }
+        var fires: [(key: String, title: String, detail: String, offer: AlertOffer, span: Int, due: Int, loop: Bool)] = []
         func meta(_ key: String, _ due: Int) -> Int {
             if let i = dueMetaIndex(key, due) { dueMeta[i].seen = true; return i }
             dueMeta.append(DueMeta(due: due, setAt: now, fired: false, key: key, seen: true))
@@ -2774,7 +2775,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     ui.lastPing[key] = p
                     var detail = processPlaceholders(trimmed(L.text))
                     if L.hasDue { detail += " · 截止 " + formatDueShort(L.due) }
-                    fires.append((key, "周期提醒 · 每 " + formatSpanHuman(L.repeatSec), detail, .cycle, 0, 0))
+                    fires.append((key, "周期提醒 · 每 " + formatSpanHuman(L.repeatSec), detail, .cycle, 0, 0, false))
                 }
             }
             guard L.hasDue else { continue }
@@ -2790,10 +2791,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             let setAt = dueMeta[mi].setAt
             let round = (setAt > 0 && L.due > setAt) ? L.due - setAt : 0
             let cycle = (L.hasStart && L.due > L.start) ? L.due - L.start : round
-            var f: (key: String, title: String, detail: String, offer: AlertOffer, span: Int, due: Int)
-            if L.kind == .countdown { f = (key, name.isEmpty ? "倒计时结束" : name, "倒计时结束 · " + formatDueText(L.due), .restart, cycle, L.due) }
-            else if fixedDate { f = (key, "截止时间到", name, .postpone, round >= 60 ? round : 86400, L.due) }
-            else { f = (key, "截止时间到", name, .restart, cycle, L.due) }
+            var f: (key: String, title: String, detail: String, offer: AlertOffer, span: Int, due: Int, loop: Bool)
+            if L.kind == .countdown { f = (key, name.isEmpty ? "倒计时结束" : name, "倒计时结束 · " + formatDueText(L.due), .restart, cycle, L.due, L.hasStart) }
+            else if fixedDate { f = (key, "截止时间到", name, .postpone, round >= 60 ? round : 86400, L.due, false) }
+            else { f = (key, "截止时间到", name, .restart, cycle, L.due, L.hasStart) }
             if hidden { continue }                       // 隐藏的条目：静默记为已提醒
             fires.append(f)
         }
@@ -2804,8 +2805,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if metaChanged { saveDueMeta() }
         nextOpenDue = nextDue; hasOpenItems = openItems
         for f in fires {
-            if f.offer == .cycle { ui.pingKey = f.key; ui.pingAt = Date() }
-            startAlert(f.title, f.detail, key: f.key, offer: f.offer, span: f.span, due: f.due)
+            startAlert(f.title, f.detail, key: f.key, offer: f.offer, span: f.span, due: f.due, loop: f.loop)
         }
         updatePeek()
     }
@@ -2813,23 +2813,38 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func bannerButtonSpec() -> [(action: BannerAction, title: String)] {
         var v: [(action: BannerAction, title: String)] = []
         let task = !ui.alertTaskKey.isEmpty && !isCountdownKey(ui.alertTaskKey)
-        if task { v.append((.done, "完成")) }
         let left = alertRestartLeft()
-        if left > 0 {
-            let label = ui.offer == .cycle ? "继续提醒" : (ui.offer == .postpone ? "推迟 " : "再计 ") + formatSpanHuman(ui.restartSpan)
-            v.append((.restart, label + String(format: " · %02ds", left)))
+        let sec = left > 0 ? String(format: " · %02ds", left) : ""
+        if ui.offer == .cycle || (ui.offer == .restart && ui.alertLoop) {   // 继续提醒 / 不再提醒，默认继续
+            v.append((.restart, "继续提醒" + sec))
+            v.append((ui.offer == .cycle ? .stopEvery : .dismiss, "不再提醒"))
+            return v
         }
-        if task && ui.offer == .postpone { v.append((.editDue, "改截止日期…")) }
-        else if ui.offer != .cycle { v.append((.snooze, "+5 分钟")) }
+        if ui.offer == .postpone && task {                                   // 确认 / 更新截止日期，默认显示逾期
+            v.append((.dismiss, "确认"))
+            v.append((.editDue, "更新截止日期…"))
+            return v
+        }
+        if task { v.append((.done, "完成")) }
+        if left > 0 && ui.offer == .restart { v.append((.restart, "再计 " + formatSpanHuman(ui.restartSpan) + sec)) }
+        v.append((.snooze, "+5 分钟"))
         v.append((.dismiss, "知道了"))
         return v
     }
 
-    /// 「再计一轮 / 顺延」按钮还剩几秒（0 = 已过期或不提供）
+    /// 限时选项还剩几秒（0 = 已过期或不提供）
     func alertRestartLeft() -> Int {
         guard ui.alertActive, ui.offer != .none, !ui.alertTaskKey.isEmpty else { return 0 }
-        if ui.offer == .cycle && ui.pingKey != ui.alertTaskKey { return 0 }
-        return max(0, Int(ceil(alertRestartSec - Date().timeIntervalSince(ui.offer == .cycle ? ui.pingAt : ui.alertStart))))
+        return max(0, Int(ceil(alertRestartSec - Date().timeIntervalSince(ui.alertStart))))
+    }
+
+    /// 限时选项 20 秒没人点：周期提醒 → 默认继续（关掉横幅）；有开始时间的倒计时 → 自动再计一轮；
+    /// 固定截止日期 → 关掉横幅，条目显示逾期。没有开始时间的倒计时照旧：「再计」按钮消失，横幅留着。
+    func expireAlertOffer() {
+        guard ui.alertActive, ui.offer != .none, !ui.alertTaskKey.isEmpty, alertRestartLeft() == 0 else { return }
+        if ui.offer == .restart && !ui.alertLoop { return }
+        if ui.offer == .restart { let now = nowEpoch(); setItemDue(-1, ui.alertTaskKey, now + ui.restartSpan, start: now) }
+        stopAlert()
     }
 
     /// 「知道了」：不重复的独立倒计时到点后从文件里移除；任务保留截止时间（显示为已超时）
@@ -2849,10 +2864,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             if let h = card.hitRects.first(where: { $0.key == key && !$0.done }) { beginToggle(h) }   // 播放完成动画
             else if completeTodo(key: key, hint: -1) { refresh(force: true) }
             return
-        case .restart where !key.isEmpty && alertRestartLeft() > 0:
+        case .restart where !key.isEmpty && (alertRestartLeft() > 0 || ui.offer == .cycle):
             let now = nowEpoch(), span = ui.restartSpan
             if ui.offer == .cycle {            // 周期提醒：继续，下一次照常提醒
-                ui.pingKey = ""
             } else if ui.offer == .postpone {  // 固定截止日期：按同样的时长把截止日期推迟到将来
                 var nd = ui.restartDue > 0 ? ui.restartDue : now
                 while nd <= now { nd += span }
@@ -2865,7 +2879,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             menuTaskKey = key; menuHint = -1
             itemSetDue()
             return
-        case .stopEvery where !key.isEmpty:   // 周期提醒：暂停（截止时间照常），可在右键菜单里继续
+        case .stopEvery where !key.isEmpty:   // 不再提醒：暂停周期提醒（_PAUSE，截止时间照常），可在右键菜单里继续
             setItemEveryPaused(-1, key, true)
         case .snooze:
             if !key.isEmpty { setItemDue(-1, key, nowEpoch() + 300) }   // 截止时间改为 5 分钟后
@@ -2878,8 +2892,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     // MARK: Alert（到点：卡片升到最前端 + 抖动 + 提醒横幅）
 
-    func startAlert(_ title: String, _ detail: String, key: String, offer: AlertOffer = .none, span: Int = 0, due: Int = 0) {
+    func startAlert(_ title: String, _ detail: String, key: String, offer: AlertOffer = .none, span: Int = 0, due: Int = 0, loop: Bool = false) {
         ui.alertTitle = title; ui.alertDetail = detail; ui.alertTaskKey = key
+        ui.alertLoop = loop && offer == .restart && span > 0
         ui.offer = (offer == .cycle || span > 0) ? offer : .none; ui.restartSpan = span; ui.restartDue = due
         ui.alertStart = Date(); ui.shakeTimes = 0
         ui.alertActive = true
