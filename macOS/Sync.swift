@@ -762,7 +762,7 @@ final class ReminderSync {
         for b in buckets {
             desired[b.name] = b.items.flatMap { it -> [MirrorItem] in
                 let L = parseLine(lines[it.line])
-                return mirrorExpand(MirrorSource(title: it.text, done: it.done, due: it.due, every: L.repeatSec, paused: L.paused, start: L.hasStart ? L.start : 0), now: now)
+                return mirrorExpand(MirrorSource(title: it.text, done: it.done, due: (L.paused && isCountdownLike(L)) ? 0 : it.due, every: L.repeatSec, paused: L.paused, start: L.hasStart ? L.start : 0), now: now)
             }
         }
         // 独立倒计时（! 行）不属于任何分组：放进默认列表

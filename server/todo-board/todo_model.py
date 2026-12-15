@@ -145,7 +145,7 @@ def _strip_flags(body: str, L: dict, allow_ok: bool, allow_due: bool, allow_fold
                     L["repeat"] = v; body = rest; changed = True; continue
         if not L["paused"]:
             tok, rest = _last_tok(body)
-            if tok.startswith("_PAUSE="):   # 旧写法：暂停中的倒计时及剩余时长
+            if tok.startswith("_PAUSE="):   # 带剩余时长的暂停（继续时从这个时长接着倒计时）
                 v = parse_span(tok[7:])
                 if v:
                     L["paused"] = True; L["pause_left"] = v
@@ -371,8 +371,8 @@ def diff_events(old_text: str, new_text: str, ts: int, rev: int, src: str) -> li
             ev.append(_ev(ts, rev, src, "complete", n, due=n["due"] or o["due"]))
         elif o["ok"] and not n["ok"]:
             ev.append(_ev(ts, rev, src, "reopen", n))
-        if o["paused"] != n["paused"] and n["repeat"]:   # _PAUSE 只暂停周期提醒
-            ev.append(_ev(ts, rev, src, "pause" if n["paused"] else "resume", n, repeat=n["repeat"]))
+        if o["paused"] != n["paused"] and (n["repeat"] or n["due"] is not None):   # 周期提醒 / 倒计时的暂停与继续
+            ev.append(_ev(ts, rev, src, "pause" if n["paused"] else "resume", n, repeat=n["repeat"] or None, left=n["pause_left"] or None))
         if o["due"] != n["due"]:
             if n["due"] is None:
                 if o["pause_left"] or n["pause_left"]:
