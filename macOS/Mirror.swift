@@ -11,7 +11,7 @@ struct MirrorSource {
     var done = false
     var due = 0            // 0 = 没有截止时间
     var every = 0          // _EVERY 间隔（秒），0 = 不是周期提醒
-    var paused = false     // _PAUSE：只停周期提醒，截止时间照常
+    var paused = false     // _PAUSE：周期提醒只停周期提醒、截止时间照常；独立倒计时整条暂停
     var start = 0          // ^开始时间：周期提醒从这里起算；0 = 没有（没有开始时间就没有周期提醒）
     var countdown = false  // 独立倒计时（! 行）
 }
@@ -28,7 +28,7 @@ enum MirrorOp: Equatable {
 /// 取未来 days 天内、且早于截止时间的每一次；有截止时间的另放一条截止提醒。暂停（_PAUSE）的只放截止提醒（没有截止时间的放一条不带时间的）。
 func mirrorExpand(_ s: MirrorSource, now: Int, days: Int = mirrorDays) -> [MirrorItem] {
     let base = MirrorItem(title: s.title, done: s.done, due: s.due)
-    if s.countdown && (s.done || s.due == 0) { return [] }
+    if s.countdown && (s.done || s.due == 0 || (s.paused && s.every == 0)) { return [] }   // 暂停中的倒计时：远端不放
     guard s.every > 0, s.start > 0, !s.done, !s.paused else { return [base] }
     var end = now + days * 86400
     if s.due > 0 { end = min(end, s.due - 1) }

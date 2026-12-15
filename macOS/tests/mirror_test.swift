@@ -32,6 +32,7 @@ import Foundation
         check(mirrorExpand(MirrorSource(title: "x", every: 30 * day, start: now), now: now) == [MirrorItem(title: "x")], "间隔超过窗口：保留一条")
         check(mirrorExpand(MirrorSource(title: "x", done: true, every: day, start: now), now: now) == [MirrorItem(title: "x", done: true)], "已完成不展开")
         check(mirrorExpand(MirrorSource(title: "x", every: day, paused: true, start: now), now: now) == [MirrorItem(title: "x")], "暂停不展开")
+        check(mirrorExpand(MirrorSource(title: "泡面", due: now + 300, paused: true, countdown: true), now: now) == [], "暂停中的倒计时不放")
         let e3 = mirrorExpand(MirrorSource(title: "稿", due: now + 2 * day + 60, every: day, start: now - 3600), now: now)
         check(e3.map { $0.due } == [now + day - 3600, now + 2 * day - 3600, now + 2 * day + 60] && !e3.last!.occurrence, "开始 + 截止：从开始起每天一次，到截止为止，另有截止提醒")
         check(mirrorExpand(MirrorSource(title: "稿", due: now + 3 * day, every: day, start: now + day + 60), now: now).map { $0.due } == [now + day + 60, now + 2 * day + 60, now + 3 * day], "开始时间在将来：从开始时间起")
