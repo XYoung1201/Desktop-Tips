@@ -163,7 +163,7 @@ Countdowns from older versions are converted to deadlines on startup; the old al
 
 | Mode | Behaviour |
 |---|---|
-| **Smart surfacing** (default for new installs) | Lives on the desktop and never covers your windows. It rises only when something matters: when a deadline enters the lead time (default 10 min) until it is handled or fires, and — if anything is open — for an 8-second glance every so often (default 45 min). While surfaced the card is **translucent, never takes focus and lets clicks pass through**; hovering makes it fainter, and holding Ctrl (⌘ on macOS) makes it solid and interactive. It stays down while a full-screen app or presentation is in front (expiry alerts excepted). |
+| **Smart surfacing** (default for new installs) | Lives on the desktop and never covers your windows. It rises only when something matters: when a deadline enters the lead time (default 10 min) until it is handled or fires, and — if anything is open — for an 8-second glance every so often (default 45 min). While surfaced the card is **translucent, never takes focus and lets clicks pass through**; hovering makes it fainter, and holding Ctrl (⌘ on macOS) makes it solid and interactive; Ctrl/⌘ **double-click** sends it back to the bottom, and those items won't surface again before their deadline (the expiry alert still fires). It stays down while a full-screen app or presentation is in front (expiry alerts excepted). |
 | Attach to desktop | Always on the desktop layer, covered by normal windows; on Windows `Win+D` does not hide it. |
 | Always on top | Above all windows; optional "hide on hover" fades it and lets clicks through once the mouse has hovered for a set delay (default 1 s; immediately / 0.5 / 1 / 2 / 3 / 5 s). |
 
@@ -184,6 +184,7 @@ Lead time (30 s / 1 / 5 / 10 min / custom / off) and periodic glance (30 / 45 / 
 | Click a timer pill | Deadline / periodic reminder: toggle remaining/date; paused periodic reminder / countdown: resume; stopwatch: pause/resume |
 | Drag the card | Move it; position is saved |
 | Double-click the card | Edit the TODO file (macOS: built-in editor window, ⌘S to save; "用默认应用打开" still opens it in another app) |
+| Ctrl (⌘ on macOS) + double-click while surfaced | Send the card to the bottom; items already near their deadline no longer surface, but still alert when due |
 | Right-click | Menu; on a row, row-specific actions appear first |
 
 ## Sync with Apple Reminders / Google Tasks

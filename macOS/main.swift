@@ -1705,7 +1705,10 @@ final class CardView: NSView {
         }
         if let h = hitRects.first(where: { $0.rect.contains(p) }) { controller?.beginToggle(h); return }
         if let h = groupRects.first(where: { $0.rect.contains(p) }) { controller?.toggleFold(h); return }
-        if event.clickCount == 2 { controller?.editTodo(); return }
+        if event.clickCount == 2 {
+            if event.modifierFlags.contains(.command), controller?.sinkPeek() == true { return }   // 轻浮层上 ⌘ 双击：沉到最下面
+            controller?.editTodo(); return
+        }
         window?.performDrag(with: event)
     }
 
@@ -2137,6 +2140,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     var lastGlance = 0
     var nextOpenDue = 0
     var hasOpenItems = false
+    var openDues: [(id: String, due: Int)] = []   // 会触发临近截止浮现的条目（id = 截止时间 + 条目）
+    var sunkDues = Set<String>()                  // 已被 ⌘ 双击沉底的条目：同一截止时间不再因临近而浮现，到点照常提醒
     let peekAlpha: CGFloat = 0.7
     let peekHoverAlpha: CGFloat = 0.18
     let peekGlanceSec = 8
@@ -2313,6 +2318,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             if upcoming { peekGlance = false }
             if !want { peekActive = false; peekGlance = false; applyMode() }
         }
+    }
+
+    /// 轻浮层上 ⌘ 双击：沉回桌面层。当前已进入提前量的条目不再因临近截止而浮现（到点提醒照常）；
+    /// 定时轻浮现从现在起重新计时。不在轻浮层时返回 false。
+    func sinkPeek() -> Bool {
+        guard peekActive else { return false }
+        let now = nowEpoch()
+        for d in openDues where d.due - now <= cfg.surfaceLead { sunkDues.insert(d.id) }
+        nextOpenDue = 0                       // 下一次截止时间检查（1 秒内）会重新算出
+        lastGlance = now
+        peekActive = false; peekGlance = false
+        applyMode()
+        return true
     }
 
     // Layout/refresh keeping the top-left corner fixed
@@ -2826,6 +2844,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         //     例外：_EVERY 周期提醒隐藏了也照常提醒；
         //   _FOLD 只是收起显示，照常提醒。
         var nextDue = 0, openItems = false
+        openDues.removeAll()
         var groupHidden: [(level: Int, hidden: Bool)] = []
         for i in lines.indices {
             var L = parseLine(lines[i])
@@ -2862,7 +2881,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             let mi = meta(key, L.due)
             if L.paused && isCountdownLike(L) { continue }   // 暂停中的倒计时：不计时、到点不提醒
             let fixedDate = L.kind == .todo && !L.cd
-            if !L.ok && !hidden && L.due > now && (nextDue == 0 || L.due < nextDue) { nextDue = L.due }
+            if !L.ok && !hidden && L.due > now {
+                let id = "\(L.due)|" + key
+                openDues.append((id, L.due))
+                if !sunkDues.contains(id) && (nextDue == 0 || L.due < nextDue) { nextDue = L.due }
+            }
             if L.ok || dueMeta[mi].fired || now < L.due { continue }
             dueMeta[mi].fired = true; metaChanged = true
             let name = processPlaceholders(trimmed(L.text))
@@ -2885,6 +2908,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if fileChanged { _ = writeTodoLines(lines) }
         if metaChanged { saveDueMeta() }
         nextOpenDue = nextDue; hasOpenItems = openItems
+        sunkDues.formIntersection(openDues.map { $0.id })   // 已到点 / 完成 / 改期的不再记着
         for f in fires {
             startAlert(f.title, f.detail, key: f.key, offer: f.offer, span: f.span, due: f.due, loop: f.loop)
         }
