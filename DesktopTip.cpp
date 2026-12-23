@@ -290,6 +290,9 @@ static long long g_peekUntil = 0;
 static long long g_lastGlance = 0;
 static long long g_nextOpenDue = 0;     // 最近一个未完成且尚未到点的截止时间（0 = 无）
 static bool g_hasOpenItems = false;
+typedef std::pair<long long, std::wstring> OpenDue;   // 截止时间 + 条目
+static std::vector<OpenDue> g_openDues;  // 会触发临近截止浮现的条目
+static std::vector<OpenDue> g_sunkDues;  // 已被 Ctrl 双击沉底的条目：同一截止时间不再因临近而浮现，到点照常提醒
 static const int PEEK_ALPHA = 178;      // 轻浮层的整体不透明度
 static const int PEEK_HOVER_ALPHA = 46; // 鼠标停在轻浮层上时
 static const int PEEK_GLANCE_SEC = 8;
@@ -1873,6 +1876,20 @@ static void EndPeek(HWND hwnd)
     ApplyDisplayMode(hwnd, g_displayMode);   // 沉回桌面层，并恢复完全不透明、可点击
 }
 
+// 轻浮层上 Ctrl 双击：沉回桌面层。当前已进入提前量的条目不再因临近截止而浮现（到点提醒照常）；
+// 定时轻浮现从现在起重新计时。不在轻浮层时返回 false。
+static bool SinkPeek(HWND hwnd)
+{
+    if (!g_peekActive || g_alertActive) return false;
+    long long now = NowEpoch();
+    for (const auto& d : g_openDues)
+        if (d.first - now <= (long long)g_surfaceLeadSec) g_sunkDues.push_back(d);
+    g_nextOpenDue = 0;                    // 下一次截止时间检查（1 秒内）会重新算出
+    g_lastGlance = now;
+    EndPeek(hwnd);
+    return true;
+}
+
 // 智能浮现：每秒随截止时间检查一起调用，决定是否以轻浮层浮到最上面
 static void UpdatePeek(HWND hwnd)
 {
@@ -1959,6 +1976,7 @@ static void CheckDeadlines(HWND hwnd)
     //   _FOLD 只是收起显示，照常提醒。
     long long nextDue = 0;
     bool openItems = false;
+    g_openDues.clear();
     std::vector<std::pair<int, bool>> groupHidden;   // 分组层级 → 是否隐藏
     for (size_t i = 0; i < lines.size(); ++i) {
         LineInfo L = ParseLine(lines[i]);
@@ -2004,7 +2022,12 @@ static void CheckDeadlines(HWND hwnd)
         size_t mi = meta(key, L.due);
         if (L.paused && IsCountdownLike(L)) continue;   // 暂停中的倒计时：不计时、到点不提醒
         bool fixedDate = (L.kind == LK_TODO && !L.cd);
-        if (!L.ok && !hidden && L.due > now && (nextDue == 0 || L.due < nextDue)) nextDue = L.due;
+        if (!L.ok && !hidden && L.due > now) {
+            OpenDue d(L.due, key);
+            g_openDues.push_back(d);
+            bool sunk = std::find(g_sunkDues.begin(), g_sunkDues.end(), d) != g_sunkDues.end();
+            if (!sunk && (nextDue == 0 || L.due < nextDue)) nextDue = L.due;
+        }
         if (L.ok || g_dueMeta[mi].fired || now < L.due) continue;
         g_dueMeta[mi].fired = true;
         metaChanged = true;
@@ -2040,6 +2063,9 @@ static void CheckDeadlines(HWND hwnd)
     if (metaChanged) SaveDueMeta();
     g_nextOpenDue = nextDue;
     g_hasOpenItems = openItems;
+    g_sunkDues.erase(std::remove_if(g_sunkDues.begin(), g_sunkDues.end(), [](const OpenDue& d) {
+        return std::find(g_openDues.begin(), g_openDues.end(), d) == g_openDues.end();
+    }), g_sunkDues.end());                // 已到点 / 完成 / 改期的不再记着
     for (const auto& f : fires) {
         StartCardAlert(hwnd, f.title, f.detail, f.key, f.offer, f.span, f.due, f.loop);
     }
@@ -5906,6 +5932,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             for (const auto& h : g_groupHitRects) if (PtInRect(&h.rc, p)) return 0;
             for (const auto& b : g_bannerButtons) if (PtInRect(&b.rc, p)) return 0;
         }
+        if ((wParam & MK_CONTROL) && SinkPeek(hWnd)) return 0;   // 轻浮层上 Ctrl 双击：沉到最下面
 
         // Prepare SHELLEXECUTEINFO to open Notepad.exe
         SHELLEXECUTEINFO sei = { 0 };
